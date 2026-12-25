@@ -1,5 +1,7 @@
 # QuVis-Pharm: Zero-Shot Chiral Pharmacology & Assay-Language Quantum-Vision LLM
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Thomasche69/quvis-pharm/blob/main/notebooks/QuVis_Pharm_Frontier_G4.ipynb)
+
 **QuVis-Pharm** adapts the `QuVis-Mol v2` symmetry-factored $SE(3)$ quantum-vision architecture (`MACE-OFF23` + `PET-ρ-OMol25` + `AIMNet2` + `ChiralSE3Scalarizer` + Zero-Gated Residual Pareto Fusion + Full-Attention-snapped `Chem-DeepStack`) to a problem where **3D quantum/chiral physics and natural-language scientific reasoning are both irreducibly required**:
 
 > **Zero-Shot Chiral Pharmacology:** Predicting bioactivity and **eutomer vs. distomer enantiomer activity cliffs** across **completely unseen ChEMBL biological assays described in free text**.
