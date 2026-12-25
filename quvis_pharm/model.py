@@ -1149,9 +1149,12 @@ class ChemFeaturePacker(nn.Module):
         self.use_mace_l0 = arm in ("mace_l0", "mace_chiral", "quantum_vision", "random_encoder")
         self.use_mace_chiral = arm in ("mace_chiral", "quantum_vision", "random_encoder")
         self.use_electronic = arm in ("electronic_only", "quantum_vision", "random_encoder")
+        self.use_rho = self.use_electronic and (
+            bool(feature_dims.has_rho_l0) or bool(feature_dims.has_rho_l1) or arm == "random_encoder"
+        )
         self.is_random_control = arm == "random_encoder"
 
-        # Instantiate ChiralSE3Scalarizers strictly for chiral/electronic arms
+        # Instantiate ChiralSE3Scalarizers strictly when corresponding equivariant irreps exist
         self.mace_scalarizer: Optional[_ChiralScalarizerAdapter] = None
         if self.use_mace_chiral:
             self.mace_scalarizer = _ChiralScalarizerAdapter(
@@ -1163,7 +1166,7 @@ class ChemFeaturePacker(nn.Module):
             )
 
         self.rho_scalarizer: Optional[_ChiralScalarizerAdapter] = None
-        if self.use_electronic:
+        if self.use_rho:
             self.rho_scalarizer = _ChiralScalarizerAdapter(
                 c_l0=max(feature_dims.rho_l0, 1),
                 c_l1=max(feature_dims.rho_l1, 1),
@@ -1213,15 +1216,19 @@ class ChemFeaturePacker(nn.Module):
                 dim_l1 += self.mace_scalarizer.frame_dim + self.mace_scalarizer.edge_dim
                 dim_l2 += self.mace_scalarizer.ps_dim + self.mace_scalarizer.frame_dim
 
-        if self.use_electronic and self.rho_scalarizer is not None:
+        if self.use_electronic:
+            rho_l0_d = feature_dims.rho_l0 if self.use_rho else 0
+            rho_ps_d = self.rho_scalarizer.ps_dim if (self.use_rho and self.rho_scalarizer is not None) else 0
+            rho_fr_d = self.rho_scalarizer.frame_dim if (self.use_rho and self.rho_scalarizer is not None) else 0
+            rho_ed_d = self.rho_scalarizer.edge_dim if (self.use_rho and self.rho_scalarizer is not None) else 0
             if self.use_split_pareto:
-                aux_dim_l0 += feature_dims.aimnet_charge_dim + feature_dims.rho_l0 + self.rho_scalarizer.ps_dim
-                aux_dim_l1 += feature_dims.aimnet_aim + self.rho_scalarizer.frame_dim + self.rho_scalarizer.edge_dim
-                aux_dim_l2 += 4 + feature_dims.aimnet_aim + feature_dims.rho_l0 + self.rho_scalarizer.frame_dim
+                aux_dim_l0 += feature_dims.aimnet_charge_dim + rho_l0_d + rho_ps_d
+                aux_dim_l1 += feature_dims.aimnet_aim + rho_fr_d + rho_ed_d
+                aux_dim_l2 += 4 + feature_dims.aimnet_aim + rho_l0_d + rho_fr_d
             else:
-                dim_l0 += feature_dims.aimnet_charge_dim + feature_dims.rho_l0 + self.rho_scalarizer.ps_dim
-                dim_l1 += feature_dims.aimnet_aim + self.rho_scalarizer.frame_dim + self.rho_scalarizer.edge_dim
-                dim_l2 += 4 + feature_dims.aimnet_aim + feature_dims.rho_l0 + self.rho_scalarizer.frame_dim
+                dim_l0 += feature_dims.aimnet_charge_dim + rho_l0_d + rho_ps_d
+                dim_l1 += feature_dims.aimnet_aim + rho_fr_d + rho_ed_d
+                dim_l2 += 4 + feature_dims.aimnet_aim + rho_l0_d + rho_fr_d
 
         self.proj_l0 = _LevelBlock(dim_l0, d_level, dropout=dropout)
         self.proj_l1 = _LevelBlock(dim_l1, d_level, dropout=dropout)
@@ -1273,7 +1280,9 @@ class ChemFeaturePacker(nn.Module):
         #   (e) Optional Boltzmann Multi-Conformer Entropy/Variance Projector (when C > 1 conformers)
         dim_ext_mace = (feature_dims.mace_l0 + feature_dims.mace_l0_final) if self.use_mace_l0 else 0
         dim_ext_elec = (
-            feature_dims.aimnet_aim + feature_dims.aimnet_charge_dim + feature_dims.rho_l0
+            feature_dims.aimnet_aim
+            + feature_dims.aimnet_charge_dim
+            + (feature_dims.rho_l0 if self.use_rho else 0)
             if self.use_electronic
             else 0
         )
@@ -1291,7 +1300,7 @@ class ChemFeaturePacker(nn.Module):
         if self.use_mace_chiral and self.mace_scalarizer is not None:
             dim_chiral_odd += self.mace_scalarizer.ps_dim
             dim_chiral_frame += self.mace_scalarizer.frame_dim + self.mace_scalarizer.edge_dim
-        if self.use_electronic and self.rho_scalarizer is not None:
+        if self.use_rho and self.rho_scalarizer is not None:
             dim_chiral_odd += self.rho_scalarizer.ps_dim
             dim_chiral_frame += self.rho_scalarizer.frame_dim + self.rho_scalarizer.edge_dim
         self.dim_chiral_odd = dim_chiral_odd
@@ -1343,8 +1352,9 @@ class ChemFeaturePacker(nn.Module):
                     nn.Linear(d_level, d_level, bias=False),
                 )
                 self.eta_odd = nn.Parameter(torch.tensor(0.45 if self.use_pareto_fusion else 1.5))
-                # Pair tasks (conformer Delta-E) are strictly 0e (parity-even): start odd_pair at exact 0.0!
-                self.eta_odd_pair = nn.Parameter(torch.zeros(1))
+                # Enantiomer activity cliffs (fsmol_stereo_cliff) are strictly parity-odd (0o) pairs:
+                # initialize eta_odd_pair active (0.45) so mirror pairs carry nonzero signal from step 0!
+                self.eta_odd_pair = nn.Parameter(torch.tensor(0.45 if self.use_pareto_fusion else 1.5))
             else:
                 self.chiral_odd_lin = None
                 self.chiral_odd_mlp = None
@@ -1531,13 +1541,13 @@ class ChemFeaturePacker(nn.Module):
             if (self.use_mace_chiral and self.fdims.has_mace_l2 and self.fdims.mace_l2 > 0)
             else None
         )
-        rho_l0 = torch.zeros((B, N_max, self.fdims.rho_l0), device=cpu) if self.use_electronic else None
-        ext_rho_l0 = torch.zeros((B, self.fdims.rho_l0), device=cpu) if self.use_electronic else None
+        rho_l0 = torch.zeros((B, N_max, self.fdims.rho_l0), device=cpu) if self.use_rho else None
+        ext_rho_l0 = torch.zeros((B, self.fdims.rho_l0), device=cpu) if self.use_rho else None
         rho_c1 = max(self.fdims.rho_l1, 1)
-        rho_l1 = torch.zeros((B, N_max, rho_c1, 3), device=cpu) if self.use_electronic else None
+        rho_l1 = torch.zeros((B, N_max, rho_c1, 3), device=cpu) if self.use_rho else None
         rho_l2 = (
             torch.zeros((B, N_max, self.fdims.rho_l2, 5), device=cpu)
-            if (self.use_electronic and self.fdims.has_rho_l2 and self.fdims.rho_l2 > 0)
+            if (self.use_rho and self.fdims.has_rho_l2 and self.fdims.rho_l2 > 0)
             else None
         )
         aim = torch.zeros((B, N_max, self.fdims.aimnet_aim), device=cpu) if self.use_electronic else None
@@ -1584,7 +1594,7 @@ class ChemFeaturePacker(nn.Module):
                 pos_pad[b, : p_t.shape[0]] = p_t
 
             if unimol_atom is not None and unimol_mol is not None:
-                ua = _first_present(md, ("unimol_atom", "unimol2_atom", "unimol2", "unimol_atomic_reprs"))
+                ua = _first_present(md, ("unimol_atom", "unimol2_atom", "unimol2", "unimol_atomic_reprs", "h_l0"))
                 ua_t = None
                 if ua is not None:
                     ua_raw = _as_float_tensor(ua, cpu)
@@ -1594,7 +1604,7 @@ class ChemFeaturePacker(nn.Module):
                     unimol_atom[b, : ua_t.shape[0]] = torch.asinh(ua_t)
                     if ext_unimol_atom is not None:
                         ext_unimol_atom[b] = ua_t.sum(dim=0)
-                um = _first_present(md, ("unimol_mol", "unimol2_cls", "unimol_cls_repr"))
+                um = _first_present(md, ("unimol_mol", "unimol2_cls", "unimol_cls_repr", "cls"))
                 if um is not None:
                     um_t = _fit_last_dim(_as_float_tensor(um, cpu).reshape(-1), self.fdims.unimol_mol)
                     unimol_mol[b] = torch.asinh(um_t)
@@ -1647,7 +1657,7 @@ class ChemFeaturePacker(nn.Module):
                     ml2_t = _fit_channel_dim(ml2_t, self.fdims.mace_l2, (5,))
                     mace_l2[b, : ml2_t.shape[0]] = ml2_t
 
-            if rho_l0 is not None and rho_l1 is not None and aim is not None and charges is not None:
+            if rho_l0 is not None and rho_l1 is not None:
                 rl0 = _first_present(md, ("rho_l0", "pet_rho_l0", "density_l0"))
                 if rl0 is not None:
                     rl0_t = _as_float_tensor(rl0, cpu)[:n]
@@ -1677,6 +1687,7 @@ class ChemFeaturePacker(nn.Module):
                         rl2_t = _fit_channel_dim(rl2_t, self.fdims.rho_l2, (5,))
                         rho_l2[b, : rl2_t.shape[0]] = rl2_t
 
+            if aim is not None and charges is not None:
                 aim_raw = _first_present(md, ("aim", "aimnet_aim", "aimnet2_aim"))
                 if aim_raw is not None:
                     aim_t = _fit_last_dim(_as_float_tensor(aim_raw, cpu)[:n], self.fdims.aimnet_aim)
@@ -1829,15 +1840,18 @@ class ChemFeaturePacker(nn.Module):
             tgt_l2.append(mace_chiral_out["pseudoscalars"])
             tgt_l2.append(mace_chiral_out["fused"])
 
-        if self.use_electronic and rho_l0 is not None and aim is not None and charges is not None:
-            assert rho_chiral_out is not None
+        if self.use_electronic and aim is not None and charges is not None:
             tgt_l0 = aux_l0_parts if self.use_split_pareto else l0_parts
             tgt_l1 = aux_l1_parts if self.use_split_pareto else l1_parts
             tgt_l2 = aux_l2_parts if self.use_split_pareto else l2_parts
             elec_global_l2 = torch.asinh(global_vec[:, 0:4]).unsqueeze(1).expand(-1, N_max, -1)
-            tgt_l0.extend([charges, rho_l0, rho_chiral_out["pseudoscalars"]])
-            tgt_l1.extend([aim, rho_chiral_out["frame_scalars"], rho_chiral_out["edge_transitions"]])
-            tgt_l2.extend([elec_global_l2, aim, rho_l0, rho_chiral_out["fused"]])
+            tgt_l0.append(charges)
+            tgt_l1.append(aim)
+            tgt_l2.extend([elec_global_l2, aim])
+            if self.use_rho and rho_l0 is not None and rho_chiral_out is not None:
+                tgt_l0.extend([rho_l0, rho_chiral_out["pseudoscalars"]])
+                tgt_l1.extend([rho_chiral_out["frame_scalars"], rho_chiral_out["edge_transitions"]])
+                tgt_l2.extend([rho_l0, rho_chiral_out["fused"]])
 
         level_0 = self.proj_l0(torch.cat(l0_parts, dim=-1), mask)
         level_1 = self.proj_l1(torch.cat(l1_parts, dim=-1), mask)
@@ -1878,11 +1892,14 @@ class ChemFeaturePacker(nn.Module):
             ext_scalar_parts.extend([ext_unimol_atom, ext_unimol_mol])
         if self.use_mace_l0 and ext_mace_l0 is not None and ext_mace_l0_final is not None:
             ext_scalar_parts.extend([ext_mace_l0, ext_mace_l0_final])
-        if self.use_electronic and ext_aim is not None and ext_charges is not None and ext_rho_l0 is not None:
+        if self.use_electronic and ext_aim is not None and ext_charges is not None:
+            elec_ext_items = [ext_aim, ext_charges]
+            if self.use_rho and ext_rho_l0 is not None:
+                elec_ext_items.append(ext_rho_l0)
             if self.use_split_ext_pareto:
-                ext_elec_parts.extend([ext_aim, ext_charges, ext_rho_l0])
+                ext_elec_parts.extend(elec_ext_items)
             else:
-                ext_scalar_parts.extend([ext_aim, ext_charges, ext_rho_l0])
+                ext_scalar_parts.extend(elec_ext_items)
 
         if mace_chiral_out is not None:
             chiral_odd_parts.append((mace_chiral_out["pseudoscalars"] * m_sum).sum(dim=1))
@@ -2246,6 +2263,31 @@ class ChemFeaturePacker(nn.Module):
             except StopIteration:
                 device = torch.device("cpu")
 
+        # Run entire geometric/chiral/extensive packing in true fp32 so pair differences
+        # (ext_scalar_a - ext_scalar_b, ch_odd_a - ch_odd_b) never suffer bf16 cancellation!
+        autocast_dev = "cuda" if device.type == "cuda" else "cpu"
+        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+            return self._forward_fp32(
+                mol_a_list=mol_a_list,
+                mol_b_list=mol_b_list,
+                device=device,
+                perturb_mode=perturb_mode,
+                mirror_flip=mirror_flip,
+                swap_pairs=swap_pairs,
+                generator=generator,
+            )
+
+    def _forward_fp32(
+        self,
+        mol_a_list: Sequence[Optional[Dict[str, Any]]],
+        mol_b_list: Optional[Sequence[Optional[Dict[str, Any]]]],
+        device: torch.device,
+        perturb_mode: str = "none",
+        mirror_flip: bool = False,
+        swap_pairs: bool = False,
+        generator: Optional[torch.Generator] = None,
+    ) -> ChemPacket:
+        B = len(mol_a_list)
         if not self.has_chem:
             empty = torch.zeros((B, 1, self.d_level), device=device)
             zmask = torch.zeros((B, 1), device=device, dtype=torch.bool)
@@ -2297,11 +2339,12 @@ class ChemFeaturePacker(nn.Module):
             boltz_desc_a,
             boltz_valid_a,
         ) = self._pack_single_side(mol_a_list, device=device, mirror_flip=mirror_flip)
-        # Preserve clean per-atom representations for molecule A (e.g. RegioSQM20 pointer head)
+        # Preserve clean per-atom representations for molecule A
         mol_a_atom_states = (a0 + a1 + a2) / 3.0
-        mol_a_heavy_mask, mol_a_aim_direct, mol_a_coords, mol_a_fp2d = self._extract_mol_a_side_aux(
-            mol_a_list, n_max=mask_a.shape[1], mask_a=mask_a, device=device
-        )
+        mol_a_heavy_mask = None
+        mol_a_aim_direct = None
+        mol_a_coords = None
+        mol_a_fp2d = None
 
         a0_s = (a0 + self.slot_a_embed[0]) * mask_a.to(dtype=a0.dtype).unsqueeze(-1)
         a1_s = (a1 + self.slot_a_embed[1]) * mask_a.to(dtype=a1.dtype).unsqueeze(-1)
@@ -3100,9 +3143,10 @@ class DeepStackGatedInjector(nn.Module):
             attn_out = torch.where(empty_rows[:, None, None], torch.zeros_like(attn_out), attn_out)
 
         delta_attn = torch.tanh(self.gamma_attn).to(dtype=work_dtype) * attn_out
-        h_mid = h_in + delta_attn
         if self.use_ffn and self.ffn is not None and self.norm_ffn is not None and self.gamma_ffn is not None:
-            ffn_out = self.ffn(self.norm_ffn(h_mid)) * has_nonzero_chem
+            # Condition FFN strictly on cross-attended chemical residual `attn_out` (never raw text `h_in`),
+            # preventing text-only residual shortcuts under perturb_mode="zero" while keeping nonzero grad at step 0.
+            ffn_out = self.ffn(self.norm_ffn(attn_out)) * has_nonzero_chem
             if empty_rows.any():
                 ffn_out = torch.where(empty_rows[:, None, None], torch.zeros_like(ffn_out), ffn_out)
             delta_total = delta_attn + torch.tanh(self.gamma_ffn).to(dtype=work_dtype) * ffn_out
@@ -3207,7 +3251,7 @@ class ChemDeepStackBridge(BaseChemBridge):
         self.ffn_mult = float(ffn_mult)
         self.use_ffn = bool(use_ffn)
 
-        # Per-level resamplers for molecule A and molecule B (pair slot)
+        # Shared per-level resampler for both Molecule A and Molecule B (preserves pair-swap symmetry!)
         self.resamplers_a = nn.ModuleList(
             [
                 _AttentionPoolResampler(
@@ -3220,23 +3264,9 @@ class ChemDeepStackBridge(BaseChemBridge):
                 for _ in range(3)
             ]
         )
-        self.resamplers_b = nn.ModuleList(
-            [
-                _AttentionPoolResampler(
-                    d_in=d_level,
-                    d_out=d_level,
-                    num_tokens=max(num_tokens - 1, 1),
-                    num_heads=min(num_heads, 8),
-                    dropout=dropout,
-                )
-                for _ in range(3)
-            ]
-        )
+        # Strictly odd, bias-free difference projector so diff_t(B, A) == -diff_t(A, B)
         self.diff_token_projs = nn.ModuleList(
-            [
-                nn.Sequential(nn.LayerNorm(d_level), nn.Linear(d_level, d_level))
-                for _ in range(3)
-            ]
+            [_OddResidualBlock(d_level, d_level, eps=1e-2) for _ in range(3)]
         )
         self.global_level_projs = nn.ModuleList(
             [nn.Linear(d_level, d_level, bias=False) for _ in range(3)]
@@ -3469,22 +3499,24 @@ class ChemDeepStackBridge(BaseChemBridge):
 
         if has_any_pair:
             mask_a_tok = torch.ones((B, self.num_tokens), device=device, dtype=torch.bool)
-            mask_b_tok = packet.is_pair.unsqueeze(1).expand(-1, self.num_tokens)
-            tok_mask = torch.cat([mask_a_tok, mask_b_tok], dim=1)  # (B, 2K)
+            mask_b_tok = packet.is_pair.unsqueeze(1).expand(-1, self.num_tokens + 1)
+            tok_mask = torch.cat([mask_a_tok, mask_b_tok], dim=1)  # (B, 2K + 1)
         else:
             tok_mask = torch.ones((B, self.num_tokens), device=device, dtype=torch.bool)  # (B, K)
 
         for lvl_idx, lvl_feat in enumerate(levels):
             tok_a = self.resamplers_a[lvl_idx](lvl_feat, packet.mol_a_mask)  # (B, K, d_level)
             if has_any_pair:
-                tok_b = self.resamplers_b[lvl_idx](lvl_feat, packet.mol_b_mask)  # (B, K-1, d_level)
+                tok_b = self.resamplers_a[lvl_idx](lvl_feat, packet.mol_b_mask)  # (B, K, d_level) shared weights!
                 if packet.diff_levels is not None:
-                    diff_t = self.diff_token_projs[lvl_idx](packet.diff_levels[lvl_idx]).unsqueeze(1)
+                    diff_in = packet.diff_levels[lvl_idx].unsqueeze(1)
+                    diff_m = packet.is_pair.unsqueeze(1)
+                    diff_t = self.diff_token_projs[lvl_idx](diff_in, diff_m)
                 else:
                     diff_t = torch.zeros((B, 1, self.d_level), device=device, dtype=tok_a.dtype)
-                tok_pair_slot = torch.cat([tok_b, diff_t], dim=1)  # (B, K, d_level)
+                tok_pair_slot = torch.cat([tok_b, diff_t], dim=1)  # (B, K + 1, d_level)
                 tok_pair_slot = tok_pair_slot * packet.is_pair.to(dtype=tok_a.dtype)[:, None, None]
-                tok = torch.cat([tok_a, tok_pair_slot], dim=1)  # (B, 2K, d_level)
+                tok = torch.cat([tok_a, tok_pair_slot], dim=1)  # (B, 2K + 1, d_level)
             else:
                 tok = tok_a
             if packet.global_summary is not None:
@@ -3762,10 +3794,17 @@ class TaskReadoutHeads(nn.Module):
 class _SMILESCharProbeEncoder(nn.Module):
     """Lightweight character-level Transformer encoder for `smiles_only` in `fast_probe` mode."""
 
-    def __init__(self, d_model: int = 256, num_layers: int = 2, num_heads: int = 8, dropout: float = 0.1) -> None:
+    def __init__(
+        self,
+        d_model: int = 256,
+        num_layers: int = 2,
+        num_heads: int = 8,
+        dropout: float = 0.1,
+        max_len: int = 256,
+    ) -> None:
         super().__init__()
         self.vocab_size = 128  # ASCII characters
-        self.max_len = 256
+        self.max_len = int(max_len)
         self.tok_emb = nn.Embedding(self.vocab_size, d_model, padding_idx=0)
         self.pos_emb = nn.Embedding(self.max_len, d_model)
         enc_layer = nn.TransformerEncoderLayer(
@@ -3847,9 +3886,9 @@ class StandaloneChemProbe(nn.Module):
         self.smiles_encoder = _SMILESCharProbeEncoder(
             d_model=d_probe, num_layers=num_layers, num_heads=num_heads, dropout=dropout
         )
-        # Stage-1 only lightweight assay-text encoder (never used in Stage 2/3 LLM mode!)
+        # Stage-1 only lightweight assay-text encoder (max_len=512 so ChEMBL headers + text never truncate)
         self.assay_encoder = _SMILESCharProbeEncoder(
-            d_model=d_probe, num_layers=max(1, num_layers - 1), num_heads=num_heads, dropout=dropout
+            d_model=d_probe, num_layers=max(1, num_layers - 1), num_heads=num_heads, dropout=dropout, max_len=512
         )
         self.assay_film = nn.Linear(d_probe, d_probe * 2)
         self.assay_fuse = nn.Sequential(

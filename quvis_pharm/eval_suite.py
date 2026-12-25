@@ -447,6 +447,56 @@ def compute_mirror_sensitivity(
     }
 
 
+def _select_stratified_gen_records(
+    benchmark: str, records: Sequence[Dict[str, Any]], max_samples: int
+) -> List[Dict[str, Any]]:
+    """Deterministically select a balanced, stratified subset for generation evaluation:
+    - `fsmol_zeroshot`: 1 active + 1 inactive per distinct test assay (not just the first 1.3 assays!)
+    - `fsmol_stereo_cliff` / `chidek_optical`: complete mirror/swap pairs covering both enantiomers & diastereomers.
+    """
+    if max_samples <= 0 or len(records) <= max_samples:
+        return list(records)
+    bm = canonical_benchmark(benchmark)
+
+    if bm == "fsmol_zeroshot":
+        by_assay: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = defaultdict(lambda: ([], []))
+        for r in records:
+            aid = str((r.get("metadata") or {}).get("assay_chembl_id") or "")
+            if int(r.get("target_value", 0)) == 1:
+                by_assay[aid][0].append(r)
+            else:
+                by_assay[aid][1].append(r)
+        picked: List[Dict[str, Any]] = []
+        aids = sorted(aid for aid, (p, n) in by_assay.items() if p and n)
+        for aid in aids:
+            picked.append(by_assay[aid][0][0])
+            picked.append(by_assay[aid][1][0])
+            if len(picked) >= max_samples:
+                break
+        return picked[:max_samples]
+
+    if bm in ("fsmol_stereo_cliff", "chidek_optical"):
+        by_pair: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for r in records:
+            pid = str((r.get("metadata") or {}).get("pair_id") or r.get("task_id"))
+            by_pair[pid].append(r)
+        # Prioritize exact enantiomer pairs first, then diastereomer pairs, keeping BOTH directions together
+        en_pids = sorted(
+            pid for pid, grp in by_pair.items() if len(grp) == 2 and (grp[0].get("metadata") or {}).get("subset") == "enantiomer"
+        )
+        other_pids = sorted(pid for pid, grp in by_pair.items() if len(grp) == 2 and pid not in en_pids)
+        ordered_pids = en_pids + other_pids
+        picked = []
+        for pid in ordered_pids:
+            if len(picked) + 2 > max_samples:
+                break
+            picked.extend(by_pair[pid])
+        return picked if picked else list(records[:max_samples])
+
+    step = max(1, len(records) // max_samples)
+    return list(records[::step][:max_samples])
+
+
 @torch.no_grad()
 def evaluate_generation(
     model: QuantumVisionLLM,
@@ -455,20 +505,23 @@ def evaluate_generation(
     cache: FeatureCacheStore,
     *,
     prompt_mode: str = "with_smiles",
-    batch_size: int = 8,
+    batch_size: int = 4,
     max_seq_len: int = 384,
     max_new_tokens: int = 24,
     max_samples: int = 64,
     seed: int = 42,
+    amp_device: str = "cpu",
+    dtype_amp: torch.dtype = torch.float32,
+    use_amp: bool = False,
 ) -> Dict[str, float]:
     bm = canonical_benchmark(benchmark)
     if model.mode != "llm_full" or model.llm is None or model.tokenizer is None or not records:
         return {"gen_exact_acc": 0.0, "gen_mcr": 0.0, "gen_drop_zero": 0.0, "gen_n": 0.0}
 
-    sub = list(records[:max_samples]) if max_samples > 0 else list(records)
+    sub = _select_stratified_gen_records(bm, records, max_samples=max_samples)
     ds = QuantumMolDataset(sub, cache, prompt_mode=prompt_mode, seed=seed)
     coll = QuantumBatchCollator(mode="llm_full", tokenizer=model.tokenizer, max_seq_len=max_seq_len, include_targets_in_lm=False)
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0, collate_fn=coll)
+    loader = DataLoader(ds, batch_size=min(batch_size, 4), shuffle=False, num_workers=0, collate_fn=coll)
 
     model.eval()
     clean_ok: List[float] = []
@@ -476,8 +529,9 @@ def evaluate_generation(
     by_pair: Dict[str, List[Tuple[str, Optional[str]]]] = defaultdict(list)
 
     for batch in loader:
-        c_txts = model.generate_text(batch, max_new_tokens=max_new_tokens, perturb_mode="none", do_sample=False)
-        z_txts = model.generate_text(batch, max_new_tokens=max_new_tokens, perturb_mode="zero", do_sample=False)
+        with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+            c_txts = model.generate_text(batch, max_new_tokens=max_new_tokens, perturb_mode="none", do_sample=False)
+            z_txts = model.generate_text(batch, max_new_tokens=max_new_tokens, perturb_mode="zero", do_sample=False)
         y_cls_t = batch["targets"]["y_cls"]
         for i in range(len(batch["benchmarks"])):
             yc = float(y_cls_t[i].item()) if math.isfinite(float(y_cls_t[i].item())) else None
@@ -619,14 +673,20 @@ def run_evaluation(
                     flat_metrics[f"{bm}_{pm}_{k}"] = _finite_float(v)
 
         if eval_generation and bm in GENERATION_EVAL_BENCHMARKS and model.mode == "llm_full":
-            gen_m = evaluate_generation(
-                model, bm, records, cache, prompt_mode=prompt_modes[0],
-                batch_size=min(batch_size, 8), max_seq_len=max_seq_len,
-                max_samples=eval_gen_max_samples, seed=seed,
-            )
-            nested_summary[bm]["generation"] = gen_m
-            for k, v in gen_m.items():
-                flat_metrics[f"{bm}_{k}"] = _finite_float(v)
+            amp_dev = "cuda" if device.type == "cuda" else "cpu"
+            for g_idx, g_pm in enumerate(prompt_modes):
+                gen_m = evaluate_generation(
+                    model, bm, records, cache, prompt_mode=g_pm,
+                    batch_size=min(batch_size, 4), max_seq_len=max_seq_len,
+                    max_samples=eval_gen_max_samples, seed=seed,
+                    amp_device=amp_dev, dtype_amp=dtype_amp, use_amp=use_amp,
+                )
+                sec_key = "generation" if g_idx == 0 else f"generation_{g_pm}"
+                nested_summary[bm][sec_key] = gen_m
+                for k, v in gen_m.items():
+                    flat_metrics[f"{bm}_{g_pm}_{k}"] = _finite_float(v)
+                    if g_idx == 0:
+                        flat_metrics[f"{bm}_{k}"] = _finite_float(v)
 
     gate_stats = model.bridge.gate_stats() if model.bridge is not None else {}
     for k, v in gate_stats.items():

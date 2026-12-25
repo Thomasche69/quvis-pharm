@@ -31,9 +31,9 @@ dependencies = [
 [project.optional-dependencies]
 quantum = [
     "e3nn>=0.4.4",
-    "mace-torch>=0.3.12",
-    "aimnet>=0.2.5",
-    "unimol-tools>=0.1.5",
+    "mace-torch>=0.3.15",
+    "aimnet>=0.2.6",
+    "unimol-tools>=0.1.6",
     "ase>=3.23.0",
 ]
 qlora = [

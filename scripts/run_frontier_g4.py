@@ -86,7 +86,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
             s1_dir = arm_root / "stage1_probe"
             existing_s1 = s1_dir / "state" / "best.pt"
             if 1 in stages:
-                if existing_s1.exists() and not args.dry_run:
+                if existing_s1.exists() and not args.force_retrain and not args.dry_run:
                     print(f"[run_frontier_g4] Reusing Stage-1 checkpoint: {existing_s1}", flush=True)
                 else:
                     cmd1 = [
@@ -100,6 +100,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                         "--seed", str(seed),
                         "--max-steps", str(args.max_steps_stage1),
                         "--batch-size", str(args.batch_size_stage1),
+                        "--eval-every", str(args.eval_every_stage1),
                         "--dtype", "bf16",
                     ]
                     if args.cache_dir:
@@ -113,30 +114,34 @@ def run_pipeline(args: argparse.Namespace) -> None:
             s2_dir = arm_root / "stage2_sft"
             existing_s2 = s2_dir / "state" / "best.pt"
             if 2 in stages:
-                cmd2 = [
-                    py, "-m", "quvis_pharm.train",
-                    "--stage", "2",
-                    "--arm", arm,
-                    "--bridge", args.bridge,
-                    "--llm-name", backbone_id,
-                    "--benchmarks", *benchmarks,
-                    "--data-dir", str(args.data_dir),
-                    "--out-dir", str(s2_dir),
-                    "--seed", str(seed),
-                    "--max-steps", str(args.max_steps_stage2),
-                    "--batch-size", str(args.batch_size_stage2),
-                    "--grad-accum", str(args.grad_accum),
-                    "--counterfactual-weight", str(args.counterfactual_weight),
-                    "--cf-every", str(args.cf_every),
-                    "--dtype", "bf16",
-                ]
-                if use_4bit:
-                    cmd2.append("--load-in-4bit")
-                if args.cache_dir:
-                    cmd2.extend(["--cache-dir", str(args.cache_dir)])
-                if stage1_ckpt is not None:
-                    cmd2.extend(["--init-packer-from", str(stage1_ckpt)])
-                _run_cmd(cmd2, dry_run=args.dry_run)
+                if existing_s2.exists() and not args.force_retrain and not args.dry_run:
+                    print(f"[run_frontier_g4] Reusing Stage-2 checkpoint: {existing_s2}", flush=True)
+                else:
+                    cmd2 = [
+                        py, "-m", "quvis_pharm.train",
+                        "--stage", "2",
+                        "--arm", arm,
+                        "--bridge", args.bridge,
+                        "--llm-name", backbone_id,
+                        "--benchmarks", *benchmarks,
+                        "--data-dir", str(args.data_dir),
+                        "--out-dir", str(s2_dir),
+                        "--seed", str(seed),
+                        "--max-steps", str(args.max_steps_stage2),
+                        "--batch-size", str(args.batch_size_stage2),
+                        "--grad-accum", str(args.grad_accum),
+                        "--counterfactual-weight", str(args.counterfactual_weight),
+                        "--cf-every", str(args.cf_every),
+                        "--eval-every", str(args.eval_every_stage2),
+                        "--dtype", "bf16",
+                    ]
+                    if use_4bit:
+                        cmd2.append("--load-in-4bit")
+                    if args.cache_dir:
+                        cmd2.extend(["--cache-dir", str(args.cache_dir)])
+                    if stage1_ckpt is not None:
+                        cmd2.extend(["--init-packer-from", str(stage1_ckpt)])
+                    _run_cmd(cmd2, dry_run=args.dry_run)
                 stage2_ckpt = existing_s2
                 final_ckpt = stage2_ckpt
             elif existing_s2.exists():
@@ -144,30 +149,35 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
             if 3 in stages:
                 s3_dir = arm_root / "stage3_grpo"
-                cmd3 = [
-                    py, "-m", "quvis_pharm.train",
-                    "--stage", "3",
-                    "--arm", arm,
-                    "--bridge", args.bridge,
-                    "--llm-name", backbone_id,
-                    "--benchmarks", *benchmarks,
-                    "--data-dir", str(args.data_dir),
-                    "--out-dir", str(s3_dir),
-                    "--seed", str(seed),
-                    "--max-steps", str(args.max_steps_stage3),
-                    "--batch-size", str(max(1, args.batch_size_stage2 // 2)),
-                    "--grpo-group-size", str(args.grpo_group_size),
-                    "--grpo-sft-anchor-weight", str(args.grpo_sft_anchor_weight),
-                    "--dtype", "bf16",
-                ]
-                if use_4bit:
-                    cmd3.append("--load-in-4bit")
-                if args.cache_dir:
-                    cmd3.extend(["--cache-dir", str(args.cache_dir)])
-                if stage2_ckpt is not None:
-                    cmd3.extend(["--resume", str(stage2_ckpt)])
-                _run_cmd(cmd3, dry_run=args.dry_run)
-                final_ckpt = s3_dir / "state" / "best.pt"
+                existing_s3 = s3_dir / "state" / "best.pt"
+                if existing_s3.exists() and not args.force_retrain and not args.dry_run:
+                    print(f"[run_frontier_g4] Reusing Stage-3 checkpoint: {existing_s3}", flush=True)
+                else:
+                    cmd3 = [
+                        py, "-m", "quvis_pharm.train",
+                        "--stage", "3",
+                        "--arm", arm,
+                        "--bridge", args.bridge,
+                        "--llm-name", backbone_id,
+                        "--benchmarks", *benchmarks,
+                        "--data-dir", str(args.data_dir),
+                        "--out-dir", str(s3_dir),
+                        "--seed", str(seed),
+                        "--max-steps", str(args.max_steps_stage3),
+                        "--batch-size", str(max(1, args.batch_size_stage2 // 2)),
+                        "--grpo-group-size", str(args.grpo_group_size),
+                        "--grpo-sft-anchor-weight", str(args.grpo_sft_anchor_weight),
+                        "--eval-every", str(args.eval_every_stage3),
+                        "--dtype", "bf16",
+                    ]
+                    if use_4bit:
+                        cmd3.append("--load-in-4bit")
+                    if args.cache_dir:
+                        cmd3.extend(["--cache-dir", str(args.cache_dir)])
+                    if stage2_ckpt is not None:
+                        cmd3.extend(["--resume", str(stage2_ckpt)])
+                    _run_cmd(cmd3, dry_run=args.dry_run)
+                final_ckpt = existing_s3
 
             if 2 in stages and 3 in stages and stage2_ckpt is not None:
                 eval_s2 = [
@@ -279,6 +289,9 @@ def main() -> int:
     p.add_argument("--max-steps-stage1", type=int, default=600)
     p.add_argument("--max-steps-stage2", type=int, default=1000)
     p.add_argument("--max-steps-stage3", type=int, default=150)
+    p.add_argument("--eval-every-stage1", type=int, default=150)
+    p.add_argument("--eval-every-stage2", type=int, default=200)
+    p.add_argument("--eval-every-stage3", type=int, default=50)
     p.add_argument("--batch-size-stage1", type=int, default=32)
     p.add_argument("--batch-size-stage2", type=int, default=4)
     p.add_argument("--grad-accum", type=int, default=4)
@@ -289,6 +302,7 @@ def main() -> int:
     p.add_argument("--run-clamp-baselines", action="store_true")
     p.add_argument("--run-ablations", action="store_true")
     p.add_argument("--eval-generation", action="store_true")
+    p.add_argument("--force-retrain", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     run_pipeline(args)

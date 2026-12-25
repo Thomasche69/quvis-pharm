@@ -160,7 +160,8 @@ def _needed_encoders_for_arm(arm: str) -> Tuple[str, ...]:
         return ("mace",)
     if arm == "electronic_only":
         return ("aimnet2", "pet_rho")
-    return ("mace", "aimnet2", "pet_rho", "unimol2")
+    # quantum_vision fuses MACE + AIMNet2 + optional PET-rho (never loads unused unimol2)
+    return ("mace", "aimnet2", "pet_rho")
 
 
 def _file_matches_encoder(fname: str, needed: Sequence[str]) -> bool:
@@ -251,32 +252,87 @@ class FeatureCacheStore:
                 if self.entries and str(mid) not in self.entries:
                     continue
                 e = self._ensure(str(mid))
-                for k, v in feat.items():
-                    if k in ("mol_id", "smiles", "canonical_smiles"):
-                        continue
-                    if isinstance(v, torch.Tensor):
-                        e[k] = v.detach().cpu()
-                    elif isinstance(v, (int, float)):
-                        e[k] = v
-                if "mace" in enc_name or "mace" in low:
-                    if "h_l0" in feat and "mace_l0" not in e:
-                        e["mace_l0"] = feat["h_l0"].detach().cpu()
-                    if "h_l1" in feat and "mace_l1" not in e:
-                        e["mace_l1"] = feat["h_l1"].detach().cpu()
-                    if "h_l2" in feat and "mace_l2" not in e:
-                        e["mace_l2"] = feat["h_l2"].detach().cpu()
-                elif "pet" in enc_name or "rho" in low:
-                    if "h_l0" in feat and "rho_l0" not in e:
-                        e["rho_l0"] = feat["h_l0"].detach().cpu()
-                    if "h_l1" in feat and "rho_l1" not in e:
-                        e["rho_l1"] = feat["h_l1"].detach().cpu()
-                    if "h_l2" in feat and "rho_l2" not in e:
-                        e["rho_l2"] = feat["h_l2"].detach().cpu()
-                elif "unimol" in enc_name or "unimol" in low:
-                    if "atom_repr" in feat and "unimol_atom" not in e:
-                        e["unimol_atom"] = feat["atom_repr"].detach().cpu()
-                    if "mol_repr" in feat and "unimol_mol" not in e:
-                        e["unimol_mol"] = feat["mol_repr"].detach().cpu()
+                is_mace = ("mace" in enc_name) or ("mace" in low)
+                is_pet = ("pet" in enc_name) or ("rho" in low)
+                is_unimol = ("unimol" in enc_name) or ("unimol" in low)
+                is_aimnet = ("aimnet" in enc_name) or ("aimnet" in low)
+
+                def _get_t(key: str) -> Optional[torch.Tensor]:
+                    val = feat.get(key)
+                    return val.detach().cpu() if isinstance(val, torch.Tensor) else None
+
+                if is_mace:
+                    for src_k, dst_k in (
+                        ("mace_l0", "mace_l0"),
+                        ("h_l0", "mace_l0"),
+                        ("mace_l1", "mace_l1"),
+                        ("h_l1", "mace_l1"),
+                        ("mace_l2", "mace_l2"),
+                        ("h_l2", "mace_l2"),
+                        ("mace_l0_final", "mace_l0_final"),
+                        ("h_final_l0", "mace_l0_final"),
+                        ("mace_forces_norm", "mace_forces_norm"),
+                        ("forces_norm", "mace_forces_norm"),
+                        ("mace_energy", "mace_energy"),
+                        ("energy", "mace_energy"),
+                    ):
+                        tv = _get_t(src_k)
+                        if tv is not None and dst_k not in e:
+                            e[dst_k] = tv
+                elif is_unimol:
+                    for src_k, dst_k in (
+                        ("unimol_atom", "unimol_atom"),
+                        ("atom_repr", "unimol_atom"),
+                        ("h_l0", "unimol_atom"),
+                        ("unimol_mol", "unimol_mol"),
+                        ("mol_repr", "unimol_mol"),
+                        ("cls", "unimol_mol"),
+                    ):
+                        tv = _get_t(src_k)
+                        if tv is not None and dst_k not in e:
+                            e[dst_k] = tv
+                elif is_aimnet:
+                    for src_k, dst_k in (
+                        ("aim", "aim"),
+                        ("aimnet_aim", "aim"),
+                        ("charges", "charges"),
+                        ("aimnet_charges", "charges"),
+                        ("local_dipole", "local_dipole"),
+                        ("dipole", "dipole"),
+                        ("aimnet_dipole", "dipole"),
+                        ("energy", "aimnet_energy"),
+                    ):
+                        tv = _get_t(src_k)
+                        if tv is not None:
+                            # AIMNet2 physical dipole takes precedence over rough PET-rho dipole sum
+                            if dst_k == "dipole" or dst_k not in e:
+                                e[dst_k] = tv
+                elif is_pet:
+                    for src_k, dst_k in (
+                        ("rho_l0", "rho_l0"),
+                        ("h_l0", "rho_l0"),
+                        ("rho_l1", "rho_l1"),
+                        ("h_l1", "rho_l1"),
+                        ("rho_l2", "rho_l2"),
+                        ("h_l2", "rho_l2"),
+                        ("rho_power", "rho_power"),
+                        ("rho_pseudoscalars", "rho_pseudoscalars"),
+                        ("dipole", "pet_rho_dipole"),
+                    ):
+                        tv = _get_t(src_k)
+                        if tv is not None and dst_k not in e:
+                            e[dst_k] = tv
+                    # Only fall back to PET-rho dipole if AIMNet2 physical dipole is absent
+                    if "dipole" not in e and "pet_rho_dipole" in e:
+                        e["dipole"] = e["pet_rho_dipole"]
+                else:
+                    for k, v in feat.items():
+                        if k in ("mol_id", "smiles", "canonical_smiles", "coords", "pos", "valid"):
+                            continue
+                        if isinstance(v, torch.Tensor) and k not in e:
+                            e[k] = v.detach().cpu()
+                        elif isinstance(v, (int, float)) and k not in e:
+                            e[k] = v
                 merged_count += 1
         logger.info("Loaded encoder cache features (%d molecule-encoder merges) for arm=%s.", merged_count, arm)
         return merged_count
@@ -648,10 +704,9 @@ def _choose_counterfactual_kwargs(batch: Dict[str, Any], step: int) -> Dict[str,
     if bms <= {"chidek_optical"}:
         return {"perturb_mode": "none", "mirror_flip": True, "swap_pairs": False}
     if bms <= {"fsmol_stereo_cliff"} and has_pairs:
-        # Alternate between exact pair-swap and exact 3D mirror flip
-        if step % 2 == 0:
-            return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": True}
-        return {"perturb_mode": "none", "mirror_flip": True, "swap_pairs": False}
+        # Strictly swap_pairs=True: exact opposite-label counterfactual for BOTH enantiomers
+        # AND diastereomers! (mirror_flip on diastereomers maps (R,R;R,S)->(S,S;S,R) with unknown label.)
+        return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": True}
     return {"perturb_mode": "shuffle" if (step % 2 == 0) else "zero", "mirror_flip": False, "swap_pairs": False}
 
 
@@ -731,8 +786,21 @@ def compute_verifiable_reward(
     cons_r = 0.0
     if counterfactual_generated_text is not None and bm in ("fsmol_stereo_cliff", "chidek_optical"):
         pred_cf, _ = parse_generated_answer(counterfactual_generated_text, bm)
+        opp_gold = (
+            ("B" if gold == "A" else ("A" if gold == "B" else None))
+            if bm == "fsmol_stereo_cliff"
+            else ("-" if gold == "+" else ("+" if gold == "-" else None))
+        )
         if pred is not None and pred_cf is not None:
-            cons_r = 0.5 if pred != pred_cf else -0.25
+            if gold is not None and opp_gold is not None and pred == gold and pred_cf == opp_gold:
+                # Exact both-correct chiral/swap flip!
+                cons_r = 0.5
+            elif pred == pred_cf:
+                # Failed to flip under mirror/swap -> penalize invariant collapse
+                cons_r = -0.25
+            else:
+                # Both clean and counterfactual wrong -> never reward a wrong clean rollout!
+                cons_r = 0.0
     return {
         "total": float(acc_r + fmt_r + cons_r),
         "accuracy": float(acc_r),
@@ -757,6 +825,7 @@ def grpo_step(
     amp_device: str = "cpu",
     dtype_amp: torch.dtype = torch.float32,
     use_amp: bool = False,
+    scaler: Optional[Any] = None,
     anchor_batch: Optional[Dict[str, Any]] = None,
     sft_anchor_weight: float = 0.3,
 ) -> Dict[str, float]:
@@ -856,6 +925,7 @@ def grpo_step(
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
+    # Pass 1: GRPO policy + KL backward (freed BEFORE anchor forward to halve Stage-3 peak VRAM!)
     with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
         new_logp = model.compute_completion_logprobs(
             mol_a_exp, mol_b_exp, p_ids_exp, p_mask_exp, gen_ids, comp_mask
@@ -870,27 +940,49 @@ def grpo_step(
         kl_pen = torch.exp(kl_diff) - kl_diff - 1.0
         token_loss = (pg_loss + kl_beta * kl_pen) * comp_mask
         grpo_loss = token_loss.sum() / comp_mask.sum().clamp_min(1.0)
-        loss = grpo_loss
+        grpo_loss_val = float(grpo_loss.detach().item())
+        mean_kl_val = float(((kl_pen * comp_mask).sum() / comp_mask.sum().clamp_min(1.0)).detach().item())
 
-        if anchor_batch is not None and sft_anchor_weight > 0.0:
-            a_out = model(anchor_batch, lm_loss_weight=0.5, task_loss_weight=1.0)
-            if a_out["loss"] is not None:
-                loss = loss + float(sft_anchor_weight) * a_out["loss"]
-
-    loss.backward()
+    if scaler is not None:
+        scaler.scale(grpo_loss).backward()
+    else:
+        grpo_loss.backward()
     model.clear_bridge_context()
+    del new_logp, log_ratio, ratio, surr1, surr2, pg_loss, kl_diff, kl_pen, token_loss, grpo_loss
+
+    # Pass 2: decoupled SFT anchor backward (mathematically identical gradients, ~50% lower activation peak!)
+    total_loss_val = grpo_loss_val
+    if anchor_batch is not None and sft_anchor_weight > 0.0:
+        with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+            a_out = model(anchor_batch, lm_loss_weight=0.5, task_loss_weight=1.0)
+            a_loss = a_out["loss"]
+        if a_loss is not None and torch.isfinite(a_loss):
+            scaled_a = float(sft_anchor_weight) * a_loss
+            total_loss_val += float(scaled_a.detach().item())
+            if scaler is not None:
+                scaler.scale(scaled_a).backward()
+            else:
+                scaled_a.backward()
+        model.clear_bridge_context()
+
+    if scaler is not None:
+        scaler.unscale_(optimizer)
     nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], max_grad_norm)
-    optimizer.step()
+    if scaler is not None:
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
     if not was_training:
         model.eval()
 
     return {
-        "grpo_loss": float(grpo_loss.detach().item()),
-        "total_loss": float(loss.detach().item()),
+        "grpo_loss": grpo_loss_val,
+        "total_loss": total_loss_val,
         "mean_reward": float(rewards.mean().item()),
         "mean_acc": float(np.mean(acc_list)) if acc_list else 0.0,
         "mean_cons": float(np.mean(cons_list)) if cons_list else 0.0,
-        "mean_kl": float(((kl_pen * comp_mask).sum() / comp_mask.sum().clamp_min(1.0)).detach().item()),
+        "mean_kl": mean_kl_val,
     }
 
 
@@ -911,10 +1003,42 @@ def evaluate_validation_score(
     dtype_amp: torch.dtype = torch.float32,
     use_amp: bool = False,
     seed: int = 42,
+    max_val_per_benchmark: int = 384,
+    eval_gen_samples: int = 0,
+    gen_max_new_tokens: int = 24,
 ) -> Dict[str, float]:
     if not val_records:
         return {"val_score": 0.0}
-    ds = QuantumMolDataset(val_records, cache, prompt_mode=prompt_mode, seed=seed)
+
+    # Deterministically cap huge val splits (e.g. fsmol_zeroshot) by assay so mid-training eval stays fast
+    by_bm_recs: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in val_records:
+        by_bm_recs[canonical_benchmark(r.get("benchmark", ""))].append(r)
+
+    selected_recs: List[Dict[str, Any]] = []
+    for bm_k in sorted(by_bm_recs.keys()):
+        recs_k = by_bm_recs[bm_k]
+        if max_val_per_benchmark > 0 and len(recs_k) > max_val_per_benchmark:
+            if bm_k == "fsmol_zeroshot":
+                # Keep whole assays (deterministically sorted) so per-assay ΔAUPRC stays unbiased
+                by_a: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+                for r in recs_k:
+                    aid = str((r.get("metadata") or {}).get("assay_chembl_id") or "")
+                    by_a[aid].append(r)
+                picked: List[Dict[str, Any]] = []
+                for aid in sorted(by_a.keys()):
+                    if len(picked) + len(by_a[aid]) <= max_val_per_benchmark or not picked:
+                        picked.extend(by_a[aid])
+                    if len(picked) >= max_val_per_benchmark:
+                        break
+                selected_recs.extend(picked)
+            else:
+                step_s = max(1, len(recs_k) // max_val_per_benchmark)
+                selected_recs.extend(recs_k[::step_s][:max_val_per_benchmark])
+        else:
+            selected_recs.extend(recs_k)
+
+    ds = QuantumMolDataset(selected_recs, cache, prompt_mode=prompt_mode, seed=seed)
     collator = QuantumBatchCollator(
         mode=model.mode, tokenizer=model.tokenizer, max_seq_len=max_seq_len, include_targets_in_lm=False
     )
@@ -944,32 +1068,60 @@ def evaluate_validation_score(
                     probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
                     ys = targets["y_cls"][idxs].numpy()
                     for loc in range(len(idxs)):
-                        yp = 1 if float(probs[loc]) >= 0.5 else 0
+                        yp = 1 if float(probs[loc]) > 0.5 + 1e-7 else 0
                         stereo_correct.append(1.0 if yp == int(round(float(ys[loc]))) else 0.0)
                 elif bm == "chidek_optical":
                     probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
                     ys = targets["y_cls"][idxs].numpy()
                     for loc in range(len(idxs)):
-                        yp = 1 if float(probs[loc]) >= 0.5 else 0
+                        yp = 1 if float(probs[loc]) > 0.5 + 1e-7 else 0
                         chidek_correct.append(1.0 if yp == int(round(float(ys[loc]))) else 0.0)
     finally:
         model.clear_bridge_context()
 
     metrics: Dict[str, float] = {}
+    # Chance-calibrated [0, 1] score terms (0.0 at random chance, 1.0 at perfect) so ΔAUPRC & Accs balance!
     score_terms: List[float] = []
     if fsmol_by_assay:
         daps = [safe_delta_auprc(ys, ps) for ys, ps in fsmol_by_assay.values() if len(set(ys)) >= 2]
         val_dap = float(np.mean(daps)) if daps else 0.0
         metrics["val_fsmol_delta_auprc"] = val_dap
-        score_terms.append(val_dap)
+        score_terms.append(2.0 * val_dap)
     if stereo_correct:
         val_sc = float(np.mean(stereo_correct))
         metrics["val_stereo_cliff_acc"] = val_sc
-        score_terms.append(val_sc)
+        score_terms.append(2.0 * (val_sc - 0.5))
     if chidek_correct:
         val_ch = float(np.mean(chidek_correct))
         metrics["val_chidek_acc"] = val_ch
-        score_terms.append(val_ch)
+        score_terms.append(2.0 * (val_ch - 0.5))
+
+    # Optional stratified generation accuracy check (used by Stage-3 GRPO checkpoint selection!)
+    if eval_gen_samples > 0 and model.mode == "llm_full" and model.llm is not None and model.tokenizer is not None:
+        gen_recs: List[Dict[str, Any]] = []
+        verif_bms = [k for k in sorted(by_bm_recs.keys()) if k in VERIFIABLE_GRPO_BENCHMARKS]
+        per_bm_g = max(2, eval_gen_samples // max(len(verif_bms), 1))
+        for bm_k in verif_bms:
+            rk = by_bm_recs[bm_k]
+            st_g = max(1, len(rk) // per_bm_g)
+            gen_recs.extend(rk[::st_g][:per_bm_g])
+        if gen_recs:
+            ds_g = QuantumMolDataset(gen_recs, cache, prompt_mode=prompt_mode, seed=seed)
+            loader_g = DataLoader(ds_g, batch_size=min(batch_size, 4), shuffle=False, num_workers=0, collate_fn=collator)
+            gen_ok: List[float] = []
+            for gb in loader_g:
+                with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                    g_txts = model.generate_text(gb, max_new_tokens=gen_max_new_tokens, do_sample=False)
+                y_cls_t = gb["targets"]["y_cls"]
+                for i in range(len(gb["benchmarks"])):
+                    yc = float(y_cls_t[i].item()) if math.isfinite(float(y_cls_t[i].item())) else None
+                    gold = _canonical_target_answer(gb["target_texts"][i], gb["benchmarks"][i], y_cls=yc)
+                    pred, _ = parse_generated_answer(str(g_txts[i]), gb["benchmarks"][i])
+                    gen_ok.append(1.0 if (gold is not None and pred == gold) else 0.0)
+            val_gen = float(np.mean(gen_ok)) if gen_ok else 0.0
+            metrics["val_gen_acc"] = val_gen
+            score_terms.append(2.0 * (val_gen - 0.5))
+
     metrics["val_score"] = float(np.mean(score_terms)) if score_terms else 0.0
     return metrics
 
@@ -978,6 +1130,27 @@ def evaluate_validation_score(
 # Main 3-Stage Training Orchestrator
 # ---------------------------------------------------------------------------
 
+def _is_no_weight_decay_param(name: str, param: nn.Parameter) -> bool:
+    if param.ndim <= 1:
+        return True
+    low = name.lower()
+    return any(
+        tok in low
+        for tok in (
+            "bias",
+            "norm",
+            "gamma_",
+            "eta_",
+            "beta_aux",
+            "hc_stream_scale",
+            "prefix_scale",
+            "log_vars",
+            "slot_",
+            "ext_token_bias",
+        )
+    )
+
+
 def build_optimizer_and_scheduler(
     model: QuantumVisionLLM,
     *,
@@ -985,21 +1158,40 @@ def build_optimizer_and_scheduler(
     llm_lr: float,
     weight_decay: float,
     max_steps: int,
+    packer_lr_scale: float = 1.0,
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
-    chem_params: List[nn.Parameter] = []
-    llm_params: List[nn.Parameter] = []
+    chem_decay: List[nn.Parameter] = []
+    chem_nodecay: List[nn.Parameter] = []
+    packer_decay: List[nn.Parameter] = []
+    packer_nodecay: List[nn.Parameter] = []
+    llm_decay: List[nn.Parameter] = []
+    llm_nodecay: List[nn.Parameter] = []
+
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
+        no_wd = _is_no_weight_decay_param(name, p)
         if name.startswith("llm."):
-            llm_params.append(p)
+            (llm_nodecay if no_wd else llm_decay).append(p)
+        elif name.startswith("packer.") and packer_lr_scale < 0.999:
+            (packer_nodecay if no_wd else packer_decay).append(p)
         else:
-            chem_params.append(p)
+            (chem_nodecay if no_wd else chem_decay).append(p)
+
     groups: List[Dict[str, Any]] = []
-    if chem_params:
-        groups.append({"params": chem_params, "lr": lr, "weight_decay": weight_decay})
-    if llm_params:
-        groups.append({"params": llm_params, "lr": llm_lr, "weight_decay": weight_decay})
+    if chem_decay:
+        groups.append({"params": chem_decay, "lr": lr, "weight_decay": weight_decay})
+    if chem_nodecay:
+        groups.append({"params": chem_nodecay, "lr": lr, "weight_decay": 0.0})
+    if packer_decay:
+        groups.append({"params": packer_decay, "lr": lr * packer_lr_scale, "weight_decay": weight_decay})
+    if packer_nodecay:
+        groups.append({"params": packer_nodecay, "lr": lr * packer_lr_scale, "weight_decay": 0.0})
+    if llm_decay:
+        groups.append({"params": llm_decay, "lr": llm_lr, "weight_decay": weight_decay})
+    if llm_nodecay:
+        groups.append({"params": llm_nodecay, "lr": llm_lr, "weight_decay": 0.0})
+
     opt = torch.optim.AdamW(groups)
     warmup = max(1, min(30, max_steps // 10))
 
@@ -1022,8 +1214,9 @@ def train_main(args: argparse.Namespace) -> Path:
     stage = int(args.stage)
     mode = "fast_probe" if stage == 1 else "llm_full"
     benchmarks = parse_benchmark_list(args.benchmarks)
-    device, eff_dtype, dtype_amp, use_amp, _ = resolve_device_and_dtype(args.device, args.dtype)
+    device, eff_dtype, dtype_amp, use_amp, use_scaler = resolve_device_and_dtype(args.device, args.dtype)
     amp_device = "cuda" if device.type == "cuda" else "cpu"
+    scaler = torch.amp.GradScaler("cuda", enabled=True) if (use_scaler and device.type == "cuda") else None
 
     cache = FeatureCacheStore()
     cache.load_molecules_jsonl(Path(args.data_dir), benchmarks)
@@ -1077,12 +1270,15 @@ def train_main(args: argparse.Namespace) -> Path:
         },
     )
 
+    # Protect pre-aligned Stage-1 packer weights from early random-bridge/head shock in Stage 2
+    packer_lr_scale = 0.15 if (stage == 2 and args.init_packer_from) else 1.0
     opt, sched = build_optimizer_and_scheduler(
         model,
         lr=args.lr,
         llm_lr=args.llm_lr,
         weight_decay=args.weight_decay,
         max_steps=args.max_steps,
+        packer_lr_scale=packer_lr_scale,
     )
 
     def _save_ckpt(path: Path, step: int, best_score: float) -> None:
@@ -1133,6 +1329,7 @@ def train_main(args: argparse.Namespace) -> Path:
                 amp_device=amp_device,
                 dtype_amp=dtype_amp,
                 use_amp=use_amp,
+                scaler=scaler,
                 anchor_batch=batch_a,
                 sft_anchor_weight=args.grpo_sft_anchor_weight,
             )
@@ -1143,12 +1340,14 @@ def train_main(args: argparse.Namespace) -> Path:
                     step, args.max_steps, st["grpo_loss"], st["mean_reward"], st["mean_acc"], st["mean_cons"], st["mean_kl"],
                 )
             if step % max(1, args.eval_every) == 0 or step == args.max_steps:
+                val_pm = "blind" if args.prompt_mode == "blind" else "with_smiles"
                 val_m = evaluate_validation_score(
                     model, val_records, cache, batch_size=max(4, args.batch_size), max_seq_len=args.max_seq_len,
-                    prompt_mode="with_smiles", amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
+                    prompt_mode=val_pm, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
+                    eval_gen_samples=36, gen_max_new_tokens=args.grpo_max_new_tokens,
                 )
                 logger.info("[Stage3-Val step %d] %s", step, json.dumps({k: round(v, 4) for k, v in val_m.items()}))
-                if val_m["val_score"] >= best_score:
+                if val_m["val_score"] >= best_score or not best_path.exists():
                     best_score = val_m["val_score"]
                     _save_ckpt(best_path, step, best_score)
         _save_ckpt(state_dir / "latest.pt", args.max_steps, best_score)
@@ -1168,51 +1367,106 @@ def train_main(args: argparse.Namespace) -> Path:
     t0 = time.time()
     cf_gen = torch.Generator(device="cpu").manual_seed(args.seed + 999)
 
+    grad_accum = max(1, int(args.grad_accum))
     for step in range(1, args.max_steps + 1):
         model.train()
         opt.zero_grad(set_to_none=True)
         step_loss_val = 0.0
-        for micro in range(max(1, args.grad_accum)):
+        step_cf_val = 0.0
+        # Rotate which micro-batch gets MolPO so every benchmark gets equal counterfactual coverage
+        cf_micro_slot = ((step // max(1, args.cf_every)) - 1) % grad_accum
+        for micro in range(grad_accum):
             batch = next(loader)
-            with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
-                out = model(batch, lm_loss_weight=args.lm_loss_weight, task_loss_weight=1.0)
-                loss = out["loss"]
-            if loss is not None and torch.isfinite(loss):
-                (loss / float(max(1, args.grad_accum))).backward()
-                step_loss_val += float(loss.detach().item()) / float(max(1, args.grad_accum))
-            model.clear_bridge_context()
-
-            # Decoupled 2-pass MolPO Counterfactual Anti-Shortcut Margin Loss
-            if (
+            do_cf_now = (
                 args.counterfactual_weight > 0.0
                 and args.arm != "smiles_only"
                 and (step % max(1, args.cf_every) == 0)
-                and micro == 0
+                and (micro == cf_micro_slot)
                 and any(b != "pharm_instruct" for b in batch["benchmarks"])
-            ):
-                s_clean = out["score_per_sample"].detach()
+            )
+            cf_kw: Dict[str, Any] = {}
+            s_cf_detached: Optional[torch.Tensor] = None
+            cf_gen_state: Optional[torch.Tensor] = None
+
+            # Pass 0 (no_grad): compute corrupted score s_cf with IDENTICAL lm_loss_weight
+            if do_cf_now:
                 cf_kw = _choose_counterfactual_kwargs(batch, step)
-                with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
-                    out_cf = model(batch, lm_loss_weight=0.0, task_loss_weight=1.0, generator=cf_gen, **cf_kw)
-                    s_cf = out_cf["score_per_sample"]
-                    cf_loss = compute_counterfactual_margin_weights(s_clean, s_cf, margin=0.35).mean()
-                if torch.isfinite(cf_loss):
-                    (float(args.counterfactual_weight) * cf_loss).backward()
+                cf_gen_state = cf_gen.get_state()
+                with torch.no_grad():
+                    with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                        out_cf_ng = model(
+                            batch,
+                            lm_loss_weight=args.lm_loss_weight,
+                            task_loss_weight=1.0,
+                            generator=cf_gen,
+                            **cf_kw,
+                        )
+                    s_cf_detached = out_cf_ng["score_per_sample"].detach().float()
                 model.clear_bridge_context()
 
+            # Pass 1: clean forward + decoupled MolPO pull-up on s_clean (-g * s_clean)
+            g_vec: Optional[torch.Tensor] = None
+            with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                out = model(batch, lm_loss_weight=args.lm_loss_weight, task_loss_weight=1.0)
+                loss = out["loss"]
+                loss_pass1 = (loss / float(grad_accum)) if (loss is not None and torch.isfinite(loss)) else None
+                if do_cf_now and s_cf_detached is not None and loss_pass1 is not None:
+                    cf_scalar, g_vec = compute_counterfactual_margin_weights(
+                        s_clean=out["score_per_sample"],
+                        s_corrupted=s_cf_detached,
+                        margin=0.35,
+                        weight=float(args.counterfactual_weight),
+                    )
+                    step_cf_val = float(cf_scalar.item())
+                    loss_pass1 = loss_pass1 - (g_vec.to(device=device) * out["score_per_sample"]).sum()
+            if loss_pass1 is not None and torch.isfinite(loss_pass1):
+                if scaler is not None:
+                    scaler.scale(loss_pass1).backward()
+                else:
+                    loss_pass1.backward()
+                step_loss_val += float(loss.detach().item()) / float(grad_accum)
+            model.clear_bridge_context()
+
+            # Pass 2: decoupled MolPO push-down on corrupted score s_cf (+g * s_cf) with bit-exact generator state
+            if do_cf_now and g_vec is not None and bool((g_vec > 1e-6).any().item()):
+                if cf_gen_state is not None:
+                    cf_gen.set_state(cf_gen_state)
+                with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                    out_cf = model(
+                        batch,
+                        lm_loss_weight=args.lm_loss_weight,
+                        task_loss_weight=1.0,
+                        generator=cf_gen,
+                        **cf_kw,
+                    )
+                    loss_pass2 = (g_vec.to(device=device) * out_cf["score_per_sample"]).sum()
+                if torch.isfinite(loss_pass2):
+                    if scaler is not None:
+                        scaler.scale(loss_pass2).backward()
+                    else:
+                        loss_pass2.backward()
+                model.clear_bridge_context()
+
+        if scaler is not None:
+            scaler.unscale_(opt)
         nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], args.max_grad_norm)
-        opt.step()
+        if scaler is not None:
+            scaler.step(opt)
+            scaler.update()
+        else:
+            opt.step()
         sched.step()
 
         if step % max(1, args.log_every) == 0 or step == args.max_steps:
             logger.info(
-                "[Stage%d step %d/%d | %.1fs] loss=%.4f lr=%.2e",
-                stage, step, args.max_steps, time.time() - t0, step_loss_val, opt.param_groups[0]["lr"],
+                "[Stage%d step %d/%d | %.1fs] loss=%.4f cf=%.4f lr=%.2e",
+                stage, step, args.max_steps, time.time() - t0, step_loss_val, step_cf_val, opt.param_groups[0]["lr"],
             )
         if step % max(1, args.eval_every) == 0 or step == args.max_steps:
+            val_pm = "blind" if args.prompt_mode == "blind" else "with_smiles"
             val_m = evaluate_validation_score(
                 model, val_records, cache, batch_size=max(8, args.batch_size), max_seq_len=args.max_seq_len,
-                prompt_mode="with_smiles", amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
+                prompt_mode=val_pm, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
             )
             logger.info("[Stage%d-Val step %d] %s", stage, step, json.dumps({k: round(v, 4) for k, v in val_m.items()}))
             if val_m["val_score"] >= best_score or not best_path.exists():
@@ -1250,7 +1504,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cf-every", type=int, default=2)
     p.add_argument("--grpo-group-size", type=int, default=4)
     p.add_argument("--grpo-max-new-tokens", type=int, default=24)
-    p.add_argument("--grpo-temperature", type=float, default=0.8)
+    p.add_argument("--grpo-temperature", type=float, default=1.0)
     p.add_argument("--grpo-clip-eps", type=float, default=0.2)
     p.add_argument("--grpo-kl-beta", type=float, default=0.04)
     p.add_argument("--grpo-sft-anchor-weight", type=float, default=0.30)

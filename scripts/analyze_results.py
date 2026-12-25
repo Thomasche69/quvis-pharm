@@ -137,18 +137,46 @@ def aggregate_results(
             entry["benchmarks"][bm] = bm_obj
         aggregated[tag] = entry
 
-    # Paired Holm-Bonferroni tests vs reference arm (matched seeds)
+    # Paired Holm-Bonferroni tests vs reference arm across:
+    #   (a) same (mode, bridge, stage) encoder/H4 ablations,
+    #   (b) cross-bridge ablations (qformer / layer0_mlp vs chem_deepstack at same mode/stage), and
+    #   (c) external baselines (e.g. CLAMP 2D dual encoders) vs the primary highest-stage reference!
     paired_tests: List[Dict[str, Any]] = []
     raw_ps: List[float] = []
-    for (mode, arm, bridge, stage, use_ext), base_seeds in sorted(groups.items()):
-        ref_key = (mode, reference_arm, bridge, stage, True)
-        if (mode, arm, bridge, stage, use_ext) == ref_key or ref_key not in groups:
+    seen_pairs: set[Tuple[str, str, str]] = set()
+
+    # Identify primary reference config (prefer highest stage chem_deepstack quantum_vision)
+    ref_candidates = [
+        k for k in groups if k[1] == reference_arm and k[4] is True
+    ]
+    ref_candidates.sort(key=lambda k: (1 if k[0] == "llm_full" else 0, 1 if k[2] == "chem_deepstack" else 0, k[3]), reverse=True)
+    primary_ref_key = ref_candidates[0] if ref_candidates else None
+
+    def _tag_of(k: Tuple[str, str, str, int, bool]) -> str:
+        m_k, a_k, b_k, st_k, ext_k = k
+        return f"{m_k}__{a_k}__{b_k}__s{st_k}" + ("" if ext_k else "__noext")
+
+    for base_key, base_seeds in sorted(groups.items()):
+        mode, arm, bridge, stage, use_ext = base_key
+        # Match against same-mode/stage chem_deepstack reference first, else same bridge, else primary reference
+        candidate_refs = [
+            (mode, reference_arm, "chem_deepstack", stage, True),
+            (mode, reference_arm, bridge, stage, True),
+        ]
+        if primary_ref_key is not None and mode == "baseline":
+            candidate_refs.insert(0, primary_ref_key)
+        ref_key = next((rk for rk in candidate_refs if rk in groups and rk != base_key), None)
+        if ref_key is None:
             continue
         ref_seeds = groups[ref_key]
         common = sorted(set(base_seeds) & set(ref_seeds))
         if len(common) < 2:
             continue
+        ref_tag = _tag_of(ref_key)
+        base_tag = _tag_of(base_key)
         for bm, (pkey, hib, _disp) in PRIMARY_METRICS.items():
+            if (bm, ref_tag, base_tag) in seen_pairs:
+                continue
             diffs: List[float] = []
             for s in common:
                 vr = _extract(ref_seeds[s], bm, prompt_mode, "clean", pkey)
@@ -156,13 +184,14 @@ def aggregate_results(
                 if vr is not None and vb is not None:
                     diffs.append((vb - vr) if hib else (vr - vb))  # negative => reference is better
             if len(diffs) >= 2:
+                seen_pairs.add((bm, ref_tag, base_tag))
                 p_one, p_two = t_test_less(diffs)
                 paired_tests.append(
                     {
                         "benchmark": bm,
                         "metric": pkey,
-                        "reference": f"{mode}__{reference_arm}__{bridge}__s{stage}",
-                        "baseline": f"{mode}__{arm}__{bridge}__s{stage}" + ("" if use_ext else "__noext"),
+                        "reference": ref_tag,
+                        "baseline": base_tag,
                         "n_seeds": len(diffs),
                         "mean_gain_ref_over_base": -sum(diffs) / len(diffs),
                         "p_one_sided": p_one,

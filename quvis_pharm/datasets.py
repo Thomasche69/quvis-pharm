@@ -32,6 +32,7 @@ CLI Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import csv
 import hashlib
 import json
@@ -448,7 +449,8 @@ def format_assay_description(row: Dict[str, Any]) -> str:
         parts.append(f"Confidence: {conf}")
     header = " | ".join(parts)
     if desc and header:
-        return f"{desc} [{header}]"
+        # Put structured ChEMBL metadata FIRST so target/assay-type/organism are never truncated
+        return f"[{header}] {desc}"
     return desc or header or "Unspecified ChEMBL bioassay."
 
 
@@ -592,6 +594,52 @@ def _build_assay_lookup(assays_df: Any) -> Dict[int, Dict[str, Any]]:
     return lookup
 
 
+def _embed_fsmol_compound_worker(
+    item: Tuple[int, str, int, int, bool]
+) -> Optional[Tuple[int, Dict[str, Any], Dict[str, Any]]]:
+    """Top-level multiprocessing worker for deterministic RDKit 3D embedding of ChEMBL compounds."""
+    cid, raw_smi, max_heavy_atoms, seed, optimize_3d = item
+    Chem, _, _ = _import_rdkit()
+    m = Chem.MolFromSmiles(raw_smi)
+    if m is None or m.GetNumHeavyAtoms() > max_heavy_atoms or m.GetNumHeavyAtoms() < 2:
+        return None
+    non_iso = canonical_non_isomeric_smiles(m)
+    iso = canonical_isomeric_smiles(m)
+    centers = Chem.FindMolChiralCenters(m, includeUnassigned=False, useLegacyImplementation=False)
+    m3d = embed_3d_deterministic(
+        m, seed=deterministic_int_seed(f"fsmol_cid:{cid}:{iso}", seed), optimize=optimize_3d
+    )
+    if m3d is None:
+        return None
+    scaf = murcko_scaffold_or_smiles(m)
+    mol_id = f"fsmol__cid_{cid:06d}"
+    rec = extract_mol_record(
+        m3d,
+        mol_id=mol_id,
+        benchmark="fsmol_zeroshot",
+        group_id=f"scaf::{scaf}",
+        split="shared",
+        smiles=non_iso,
+        canonical_smi=non_iso,
+        isomeric_smi=iso,
+        metadata={
+            "compound_idx": cid,
+            "scaffold": scaf,
+            "is_chiral": len(centers) > 0,
+            "num_stereocenters": len(centers),
+            "cip_centers": [c[1] for c in centers],
+        },
+    )
+    cmeta = {
+        "mol_id": mol_id,
+        "non_iso": non_iso,
+        "iso": iso,
+        "is_chiral": len(centers) > 0,
+        "num_stereocenters": len(centers),
+    }
+    return cid, rec, cmeta
+
+
 # ---------------------------------------------------------------------------
 # Benchmark 1: fsmol_zeroshot (Official FS-Mol + CLAMP Assay-Text Zero-Shot)
 # ---------------------------------------------------------------------------
@@ -703,54 +751,43 @@ def build_fsmol_zeroshot(
     # Deduplicate compounds across selected rows and embed deterministically in 3D
     cid_to_meta: Dict[int, Dict[str, Any]] = {}
     unique_cids = sorted({cid for sp_rows in selected_rows.values() for _, cid, _, _, _ in sp_rows})
-    logger.info("[fsmol_zeroshot] Embedding %d unique ChEMBL compounds in 3D...", len(unique_cids))
+    n_workers = min(os.cpu_count() or 1, 8) if len(unique_cids) >= 200 else 1
+    logger.info(
+        "[fsmol_zeroshot] Embedding %d unique ChEMBL compounds in 3D (workers=%d)...",
+        len(unique_cids),
+        n_workers,
+    )
 
     embedded_mols: Dict[int, Dict[str, Any]] = {}
     skipped_mols = 0
-    for idx_i, cid in enumerate(unique_cids):
+    work_items = [(cid, smiles_arr[cid], max_heavy_atoms, seed, optimize_3d) for cid in unique_cids]
+
+    def _consume_result(idx_i: int, res: Optional[Tuple[int, Dict[str, Any], Dict[str, Any]]]) -> None:
+        nonlocal skipped_mols
         if idx_i > 0 and idx_i % 2000 == 0:
             logger.info("[fsmol_zeroshot] Embedded %d / %d compounds...", idx_i, len(unique_cids))
-        raw_smi = smiles_arr[cid]
-        m = Chem.MolFromSmiles(raw_smi)
-        if m is None or m.GetNumHeavyAtoms() > max_heavy_atoms or m.GetNumHeavyAtoms() < 2:
+        if res is None:
             skipped_mols += 1
-            continue
-        non_iso = canonical_non_isomeric_smiles(m)
-        iso = canonical_isomeric_smiles(m)
-        centers = Chem.FindMolChiralCenters(m, includeUnassigned=False, useLegacyImplementation=False)
-        m3d = embed_3d_deterministic(
-            m, seed=deterministic_int_seed(f"fsmol_cid:{cid}:{iso}", seed), optimize=optimize_3d
-        )
-        if m3d is None:
-            skipped_mols += 1
-            continue
-        scaf = murcko_scaffold_or_smiles(m)
-        mol_id = f"fsmol__cid_{cid:06d}"
-        rec = extract_mol_record(
-            m3d,
-            mol_id=mol_id,
-            benchmark="fsmol_zeroshot",
-            group_id=f"scaf::{scaf}",
-            split="shared",
-            smiles=non_iso,
-            canonical_smi=non_iso,
-            isomeric_smi=iso,
-            metadata={
-                "compound_idx": cid,
-                "scaffold": scaf,
-                "is_chiral": len(centers) > 0,
-                "num_stereocenters": len(centers),
-                "cip_centers": [c[1] for c in centers],
-            },
-        )
-        embedded_mols[cid] = rec
-        cid_to_meta[cid] = {
-            "mol_id": mol_id,
-            "non_iso": non_iso,
-            "iso": iso,
-            "is_chiral": len(centers) > 0,
-            "num_stereocenters": len(centers),
-        }
+            return
+        cid_r, rec_r, cmeta_r = res
+        embedded_mols[cid_r] = rec_r
+        cid_to_meta[cid_r] = cmeta_r
+
+    if n_workers > 1:
+        try:
+            with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                for idx_i, res in enumerate(pool.map(_embed_fsmol_compound_worker, work_items, chunksize=32)):
+                    _consume_result(idx_i, res)
+        except Exception as mp_err:
+            logger.warning("[fsmol_zeroshot] Parallel embedding unavailable (%s); falling back to serial.", mp_err)
+            embedded_mols.clear()
+            cid_to_meta.clear()
+            skipped_mols = 0
+            for idx_i, item in enumerate(work_items):
+                _consume_result(idx_i, _embed_fsmol_compound_worker(item))
+    else:
+        for idx_i, item in enumerate(work_items):
+            _consume_result(idx_i, _embed_fsmol_compound_worker(item))
 
     # Emit tasks grouped strictly by official FS-Mol assay split (group_id = assay_id)
     tasks_by_split: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": [], "test": []}
@@ -1184,16 +1221,26 @@ def build_chidek_optical(
                 continue
 
     try:
+        import sys as _sys
         import pandas as pd
 
+        # Shim legacy numpy.core / numpy._core module alias across NumPy 1.x / 2.x pickles
+        if hasattr(np, "_core") and "numpy.core" not in _sys.modules:
+            _sys.modules["numpy.core"] = np._core  # type: ignore[attr-defined]
         df_or = pd.read_pickle(pkl_path)
         rows = [(i, r) for i, (_, r) in enumerate(df_or.iterrows())]
-    except Exception:
+    except Exception as pkl_err:
+        logger.warning("[chidek_optical] pd.read_pickle failed (%s); trying raw pickle.load.", pkl_err)
         with open(pkl_path, "rb") as f:
-            rows = list(enumerate(pickle.load(f)))
+            raw_obj = pickle.load(f)
+        if hasattr(raw_obj, "iterrows"):
+            rows = [(i, r) for i, (_, r) in enumerate(raw_obj.iterrows())]
+        else:
+            rows = list(enumerate(raw_obj))
 
     parsed_entries: List[Dict[str, Any]] = []
     seen: Set[Tuple[int, bool]] = set()
+    parse_errors = 0
     for _, row in rows:
         try:
             raw_id = str(row["id"])
@@ -1228,7 +1275,15 @@ def build_chidek_optical(
                 }
             )
         except Exception:
+            parse_errors += 1
             continue
+
+    if not parsed_entries:
+        raise RuntimeError(
+            f"[chidek_optical] Loaded 0 valid molecules from {pkl_path} "
+            f"(raw rows={len(rows)}, parse_errors={parse_errors}, id2or={len(id2or)}). "
+            "Check pandas/numpy/rdkit pickle compatibility."
+        )
 
     split_map = deterministic_group_split([e["group_id"] for e in parsed_entries], seed=seed, ratios=(0.8, 0.1, 0.1))
     by_parent: Dict[int, Dict[bool, str]] = defaultdict(dict)

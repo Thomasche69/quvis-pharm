@@ -48,7 +48,7 @@ from quvis_pharm.datasets import (
     run_self_test,
     write_benchmark_bundle,
 )
-from quvis_pharm.eval_suite import run_evaluation
+from quvis_pharm.eval_suite import _select_stratified_gen_records, run_evaluation
 from quvis_pharm.model import (
     ChemFeaturePacker,
     FeatureDims,
@@ -57,10 +57,15 @@ from quvis_pharm.model import (
     compute_task_loss_per_sample,
 )
 from quvis_pharm.train import (
+    FeatureCacheStore,
+    _choose_counterfactual_kwargs,
     atomic_torch_save,
+    build_arg_parser as build_train_arg_parser,
+    build_optimizer_and_scheduler,
     compute_verifiable_reward,
     grpo_step,
     parse_generated_answer,
+    train_main,
 )
 
 
@@ -578,6 +583,241 @@ def test_datasets_offline_self_test() -> None:
     run_self_test()
 
 
+def test_p0_feature_cache_store_key_aliasing_and_no_clobber() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d_data = Path(tmp) / "data"
+        d_cache = Path(tmp) / "cache"
+        (d_data / "chidek_optical").mkdir(parents=True)
+        d_cache.mkdir(parents=True)
+
+        # Write 1 molecule in molecules.jsonl
+        mol_rec = {
+            "mol_id": "m_001",
+            "atomic_numbers": [6, 7, 8, 9],
+            "coords": [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [0.0, 1.4, 0.0], [0.0, 0.0, 1.4]],
+            "canonical_smiles": "C(N)(O)F",
+            "smiles": "C(N)(O)F",
+        }
+        (d_data / "chidek_optical" / "molecules.jsonl").write_text(json.dumps(mol_rec) + "\n", encoding="utf-8")
+
+        # Write exact encoder.py output schemas (including unimol2 h_l0/cls, mace h_final_l0/forces_norm, aimnet2/pet_rho dipole)
+        torch.save(
+            {
+                "m_001": {
+                    "h_l0": torch.ones((4, 128), dtype=torch.float16),
+                    "h_l1": torch.ones((4, 128, 3), dtype=torch.float32),
+                    "h_l2": torch.ones((4, 64, 5), dtype=torch.float16),
+                    "h_final_l0": torch.ones((4, 128), dtype=torch.float16) * 2.0,
+                    "forces_norm": torch.ones((4,), dtype=torch.float32) * 0.5,
+                    "energy": torch.tensor(-10.0),
+                }
+            },
+            d_cache / "chidek_optical_mace.pt",
+        )
+        torch.save(
+            {
+                "m_001": {
+                    "h_l0": torch.ones((4, 512), dtype=torch.float16) * 3.0,
+                    "cls": torch.ones((512,), dtype=torch.float16) * 4.0,
+                }
+            },
+            d_cache / "chidek_optical_unimol2.pt",
+        )
+        aim_dip = torch.tensor([1.25, -0.5, 0.75], dtype=torch.float32)
+        torch.save(
+            {
+                "m_001": {
+                    "aim": torch.ones((4, 256), dtype=torch.float16),
+                    "charges": torch.zeros((4, 1), dtype=torch.float32),
+                    "dipole": aim_dip,
+                }
+            },
+            d_cache / "chidek_optical_aimnet2.pt",
+        )
+        torch.save(
+            {
+                "m_001": {
+                    "rho_l0": torch.ones((4, 32), dtype=torch.float16),
+                    "rho_l1": torch.ones((4, 32, 3), dtype=torch.float32),
+                    "rho_l2": torch.ones((4, 32, 5), dtype=torch.float16),
+                    "dipole": torch.tensor([99.0, 99.0, 99.0], dtype=torch.float32),
+                }
+            },
+            d_cache / "chidek_optical_pet_rho.pt",
+        )
+
+        # 1. unimol2 arm MUST receive non-zero unimol_atom & unimol_mol (fixes silent zero bug!)
+        st_uni = FeatureCacheStore()
+        st_uni.load_molecules_jsonl(d_data, ["chidek_optical"])
+        st_uni.load_cache_dir(d_cache, ["chidek_optical"], arm="unimol2")
+        fdims_uni = st_uni.infer_feature_dims()
+        assert fdims_uni.has_unimol and fdims_uni.unimol_atom == 512 and fdims_uni.unimol_mol == 512
+        pk_uni = ChemFeaturePacker(arm="unimol2", feature_dims=fdims_uni, d_level=32).eval()
+        pkt_uni = pk_uni([st_uni.get("m_001")], None, torch.device("cpu"))
+        assert pkt_uni.global_summary is not None and pkt_uni.global_summary.abs().sum().item() > 0.0
+
+        # 2. quantum_vision MUST preserve mace_l0_final (128!), forces, AIMNet2 dipole, and skip unimol2!
+        st_qv = FeatureCacheStore()
+        st_qv.load_molecules_jsonl(d_data, ["chidek_optical"])
+        st_qv.load_cache_dir(d_cache, ["chidek_optical"], arm="quantum_vision")
+        fdims_qv = st_qv.infer_feature_dims()
+        assert fdims_qv.has_mace_final and fdims_qv.mace_l0_final == 128
+        assert fdims_qv.has_forces and fdims_qv.has_dipole
+        assert not fdims_qv.has_unimol, "quantum_vision should not load unused unimol2 cache"
+        assert torch.allclose(st_qv.get("m_001")["dipole"], aim_dip), "pet_rho must not clobber AIMNet2 physical dipole"
+
+
+def test_p0_eta_odd_pair_init_and_no_phantom_rho() -> None:
+    # 1. Exact mirror enantiomer pair MUST emit nonzero ext_pair at step-0 default init!
+    fdims_no_rho = FeatureDims(
+        unimol_atom=16, unimol_mol=16, mace_l0=16, mace_l1=8, mace_l2=4, mace_l0_final=16,
+        rho_l0=32, rho_l1=32, rho_l2=32, aimnet_aim=16, aimnet_charge_dim=1,
+        has_rho_l0=False, has_rho_l1=False, has_rho_l2=False,
+    )
+    pk_qv = ChemFeaturePacker(arm="quantum_vision", feature_dims=fdims_no_rho, d_level=32, use_pareto_fusion=True).eval()
+    assert pk_qv.rho_scalarizer is None, "rho_scalarizer must be disabled when pet_rho is absent (zero phantom frames!)"
+
+    m_a = _make_chiral_mol(seed=19)
+    # Build exact P=-I mirror partner (0e identical, 1o and pos negated)
+    m_b = dict(m_a)
+    m_b["pos"] = -m_a["pos"]
+    m_b["mace_l1"] = -m_a["mace_l1"]
+
+    p_ab = pk_qv([m_a], [m_b], torch.device("cpu"), swap_pairs=False)
+    p_ba = pk_qv([m_a], [m_b], torch.device("cpu"), swap_pairs=True)
+    assert p_ab.ext_pair is not None and p_ba.ext_pair is not None
+    assert p_ab.ext_pair.abs().max().item() > 1e-4, "Enantiomer pair must have nonzero ext_pair at step-0 init"
+    assert (p_ab.ext_pair + p_ba.ext_pair).abs().max().item() < 1e-5, "ext_pair must be strictly swap-antisymmetric"
+
+    # 2. electronic_only without pet_rho must run cleanly without phantom rho_scalarizer
+    pk_el = ChemFeaturePacker(arm="electronic_only", feature_dims=fdims_no_rho, d_level=32).eval()
+    assert pk_el.rho_scalarizer is None
+    p_el = pk_el([m_a], None, torch.device("cpu"))
+    assert torch.isfinite(p_el.global_summary).all()
+
+
+def test_p0_live_multistep_molpo_training_and_optimizer_groups() -> None:
+    from rdkit import Chem
+
+    with tempfile.TemporaryDirectory() as tmp:
+        data_dir = Path(tmp) / "data"
+        out_dir = Path(tmp) / "runs"
+        mols_sc: List[Dict[str, Any]] = []
+        tasks_sc: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": [], "test": []}
+        pairs = [
+            ("C[C@H](O)F", "C[C@@H](O)F", "train"),
+            ("C[C@H](N)Cl", "C[C@@H](N)Cl", "train"),
+            ("CC[C@H](O)C", "CC[C@@H](O)C", "val"),
+            ("C[C@H](O)C(=O)O", "C[C@@H](O)C(=O)O", "test"),
+        ]
+        for idx, (sr, ss, sp) in enumerate(pairs):
+            mr = embed_3d_deterministic(Chem.MolFromSmiles(sr), seed=100 + idx)
+            assert mr is not None
+            ms = mirror_mol_z(mr)
+            ni = canonical_non_isomeric_smiles(mr)
+            aid = f"CHEMBL_M{idx}"
+            mid_r, mid_s = f"mp_{idx}_r", f"mp_{idx}_s"
+            for mid, mobj, iso_s in ((mid_r, mr, canonical_isomeric_smiles(mr)), (mid_s, ms, canonical_isomeric_smiles(ms))):
+                mols_sc.append(
+                    extract_mol_record(
+                        mobj, mol_id=mid, benchmark="fsmol_stereo_cliff", group_id=f"assay::{aid}", split=sp,
+                        smiles=ni, canonical_smi=ni, isomeric_smi=iso_s,
+                    )
+                )
+            for tag_o, ma, mb, yv, at in (("ab", mid_r, mid_s, 1, "A"), ("ba", mid_s, mid_r, 0, "B")):
+                tasks_sc[sp].append(
+                    {
+                        "task_id": f"t_{idx}_{tag_o}",
+                        "benchmark": "fsmol_stereo_cliff",
+                        "split": sp,
+                        "group_id": f"assay::{aid}",
+                        "mol_ids": [ma, mb],
+                        "assay_text": f"[Target: {aid}] Selective chiral inhibition assay.",
+                        "prompt_with_smiles": f"Bioassay: {aid}\nSMILES: {ni}. A or B?",
+                        "prompt_blind": f"Bioassay: {aid}\nA or B?",
+                        "target_value": yv,
+                        "target_text": at,
+                        "metadata": {
+                            "pair_id": f"p_{idx}",
+                            "subset": "enantiomer",
+                            "assay_chembl_id": aid,
+                            "non_isomeric_smiles": ni,
+                            "delta_pact": 2.0 if yv == 1 else -2.0,
+                        },
+                    }
+                )
+        write_benchmark_bundle(data_dir, "fsmol_stereo_cliff", mols_sc, tasks_sc, forbid_stereo_smiles=True)
+
+        # Live 4-step Stage-1 run exercising decoupled 2-pass MolPO on steps 2 & 4!
+        t_args = build_train_arg_parser().parse_args([
+            "--stage", "1",
+            "--arm", "mace_chiral",
+            "--benchmarks", "fsmol_stereo_cliff",
+            "--data-dir", str(data_dir),
+            "--out-dir", str(out_dir),
+            "--max-steps", "4",
+            "--batch-size", "2",
+            "--grad-accum", "2",
+            "--cf-every", "2",
+            "--counterfactual-weight", "0.25",
+            "--eval-every", "2",
+            "--log-every", "2",
+            "--device", "cpu",
+            "--dtype", "fp32",
+        ])
+        best_ckpt = train_main(t_args)
+        assert best_ckpt.exists()
+
+        # Verify optimizer puts gates / norms / log_vars into weight_decay=0.0 and scales packer LR
+        cfg = ModelConfig(mode="fast_probe", arm="quantum_vision", d_level=32, probe_dim=32, probe_layers=1, probe_heads=4, feature_dims=_tiny_fdims())
+        mdl = QuantumVisionLLM(cfg)
+        opt, _ = build_optimizer_and_scheduler(mdl, lr=3e-4, llm_lr=5e-5, weight_decay=1e-2, max_steps=10, packer_lr_scale=0.15)
+        no_wd_ids = {id(p) for g in opt.param_groups if g["weight_decay"] == 0.0 for p in g["params"]}
+        assert id(mdl.packer.eta_odd_pair) in no_wd_ids
+        assert id(mdl.packer.beta_aux_levels) in no_wd_ids
+        assert mdl.uncertainty_loss is not None
+        for lp in mdl.uncertainty_loss.log_vars.values():
+            assert id(lp) in no_wd_ids
+        packer_lrs = {g["lr"] for g in opt.param_groups for p in g["params"] if p is mdl.packer.eta_odd_pair}
+        assert packer_lrs == {3e-4 * 0.15}
+
+
+def test_p1_reward_monotonicity_diastereomer_cf_and_notebook_syntax() -> None:
+    import ast
+
+    # 1. Perverse reward check: wrong clean + wrong opposite MUST NOT earn +0.5 consistency!
+    r_both_ok = compute_verifiable_reward("<answer>A</answer>", "A", "fsmol_stereo_cliff", y_cls=1.0, counterfactual_generated_text="<answer>B</answer>")
+    r_both_wrong = compute_verifiable_reward("<answer>B</answer>", "A", "fsmol_stereo_cliff", y_cls=1.0, counterfactual_generated_text="<answer>A</answer>")
+    r_inv_wrong = compute_verifiable_reward("<answer>B</answer>", "A", "fsmol_stereo_cliff", y_cls=1.0, counterfactual_generated_text="<answer>B</answer>")
+    assert r_both_ok["consistency"] == 0.5
+    assert r_both_wrong["consistency"] == 0.0, f"Wrong clean must not get positive consistency bonus: {r_both_wrong}"
+    assert r_inv_wrong["consistency"] == -0.25
+
+    # 2. Diastereomer-safe counterfactual: fsmol_stereo_cliff ALWAYS uses swap_pairs=True (never mirror_flip!)
+    b_sc = _make_batch(batch_size=2, benchmark="fsmol_stereo_cliff", is_pair=True)
+    for st in (1, 2, 3, 4):
+        kw = _choose_counterfactual_kwargs(b_sc, st)
+        assert kw["swap_pairs"] is True and kw["mirror_flip"] is False
+
+    # 3. Stratified generation sampling across multiple assays
+    zs_recs = [
+        {"task_id": f"a{a}_{y}_{k}", "target_value": y, "metadata": {"assay_chembl_id": f"A{a:02d}"}}
+        for a in range(10) for k in range(5) for y in (0, 1)
+    ]
+    sub = _select_stratified_gen_records("fsmol_zeroshot", zs_recs, max_samples=12)
+    distinct_assays = {r["metadata"]["assay_chembl_id"] for r in sub}
+    assert len(distinct_assays) == 6, f"Expected 6 distinct assays (12/2), got {len(distinct_assays)}"
+
+    # 4. Notebook JSON + Python syntax check for every code cell
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "QuVis_Pharm_Frontier_G4.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) >= 7
+    for idx, cell in enumerate(code_cells, start=1):
+        src = "".join(cell.get("source", []))
+        ast.parse(src, filename=f"cell_{idx}.py")
+
+
 if __name__ == "__main__":
     tests = [
         test_chiral_se3_exact_so3_and_parity,
@@ -589,6 +829,10 @@ if __name__ == "__main__":
         test_frontier_llm_backbone_and_grpo_step,
         test_qwen4_moe_hyper_connections_integration,
         test_datasets_offline_self_test,
+        test_p0_feature_cache_store_key_aliasing_and_no_clobber,
+        test_p0_eta_odd_pair_init_and_no_phantom_rho,
+        test_p0_live_multistep_molpo_training_and_optimizer_groups,
+        test_p1_reward_monotonicity_diastereomer_cf_and_notebook_syntax,
     ]
     for fn in tests:
         print(f"[RUN] {fn.__name__} ...", end=" ", flush=True)
