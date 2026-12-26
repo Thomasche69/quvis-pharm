@@ -210,6 +210,29 @@ def _load_existing_cache(out_path: Union[str, Path], resume: bool) -> Dict[str, 
     return {}
 
 
+def _cache_entry_matches_mol(cache: Dict[str, Dict[str, Any]], mol: Dict[str, Any], tol: float = 1e-3) -> bool:
+    """Geometry-verified cache hit check for `--resume` (prevents silent tensor/coord mismatch
+    if a benchmark rebuild ever shifts mol_id indices or regenerates 3D conformers!)."""
+    entry = cache.get(mol["mol_id"])
+    if not isinstance(entry, dict):
+        return False
+    n_expected = len(mol["symbols"])
+    c_coords = entry.get("coords")
+    if isinstance(c_coords, torch.Tensor):
+        if tuple(c_coords.shape) != (n_expected, 3):
+            return False
+        m_coords = torch.from_numpy(mol["coords"]).to(dtype=torch.float32)
+        if float((c_coords.float() - m_coords).abs().max().item()) > tol:
+            return False
+        return True
+    # Legacy fallback if cached entry lacked "coords": verify primary per-atom tensor length
+    for k in ("h_l0", "aim", "rho_l0", "node_emb"):
+        t = entry.get(k)
+        if isinstance(t, torch.Tensor) and t.ndim >= 2:
+            return int(t.shape[0]) == n_expected
+    return True
+
+
 def _save_cache_atomic(
     cache: Dict[str, Dict[str, Any]],
     out_path: Union[str, Path],
@@ -372,13 +395,53 @@ def extract_unimol2(
         init_kwargs["use_gpu"] = dev.startswith("cuda")
 
     urepr = UniMolRepr(**init_kwargs)
+    # Detect active model's exact output convention (heavy_only, has_cls, has_eos, embed_dim) ONCE
+    # using a molecule with >=3 H atoms so 1-H/2-H molecules NEVER suffer shape ambiguity!
+    model_heavy_only: Optional[bool] = None
+    model_has_cls: bool = False
+    model_has_eos: bool = False
+    probe_dim: Optional[int] = None
+
+    def _probe_layout(urepr_obj: Any, probe_mol: Dict[str, Any]) -> Tuple[bool, bool, bool, int]:
+        p_out = urepr_obj.get_repr(
+            data={"atoms": [probe_mol["symbols"]], "coordinates": [probe_mol["coords"].astype(np.float64)]},
+            return_atomic_reprs=True,
+        )
+        pa = np.asarray(p_out["atomic_reprs"][0], dtype=np.float32)
+        pc = np.asarray(p_out["cls_repr"][0], dtype=np.float32).reshape(-1)
+        na = len(probe_mol["symbols"])
+        nh = sum(1 for z in probe_mol["atomic_numbers"] if int(z) > 1)
+        pdim = int(pa.shape[-1])
+        first_is_cls = bool(pa.shape[0] > 0 and pa.shape[-1] == pc.shape[0] and np.allclose(pa[0], pc, atol=1e-2))
+        if na - nh >= 3:
+            if pa.shape[0] == na:
+                return False, False, False, pdim
+            if pa.shape[0] == na + 1:
+                return False, True, False, pdim
+            if pa.shape[0] == na + 2:
+                return False, True, True, pdim
+            if pa.shape[0] == nh:
+                return True, False, False, pdim
+            if pa.shape[0] == nh + 1:
+                return True, True, False, pdim
+            if pa.shape[0] == nh + 2:
+                return True, True, True, pdim
+        # Fallback when probe has <3 H atoms: disambiguate using CLS check + active_model_name
+        if pa.shape[0] == na and not first_is_cls:
+            return False, False, False, pdim
+        if pa.shape[0] == nh + 1 and first_is_cls:
+            return True, True, False, pdim
+        if pa.shape[0] == nh + 2 and first_is_cls:
+            return True, True, True, pdim
+        return (nh != na and pa.shape[0] in (nh, nh + 1, nh + 2)), first_is_cls, (pa.shape[0] in (na + 2, nh + 2)), pdim
+
     if mols:
-        probe_m = mols[0]
+        probe_m = next(
+            (m for m in mols if (len(m["symbols"]) - sum(1 for z in m["atomic_numbers"] if int(z) > 1)) >= 3),
+            mols[0],
+        )
         try:
-            urepr.get_repr(
-                data={"atoms": [probe_m["symbols"]], "coordinates": [probe_m["coords"].astype(np.float64)]},
-                return_atomic_reprs=True,
-            )
+            model_heavy_only, model_has_cls, model_has_eos, probe_dim = _probe_layout(urepr, probe_m)
         except Exception as v2_err:
             print(
                 f"[unimol2] unimolv2 failed on custom 3D coords ({type(v2_err).__name__}: {v2_err}); "
@@ -388,13 +451,35 @@ def extract_unimol2(
             active_model_name = "unimolv1"
             init_kwargs["model_name"] = active_model_name
             urepr = UniMolRepr(**init_kwargs)
+            try:
+                model_heavy_only, model_has_cls, model_has_eos, probe_dim = _probe_layout(urepr, probe_m)
+            except Exception:
+                model_heavy_only = False
+                model_has_cls = False
+                model_has_eos = False
 
-    todo = [m for m in mols if m["mol_id"] not in cache]
-    inferred_dim: Optional[int] = None
-    for entry in cache.values():
-        if entry.get("valid", True) and "h_l0" in entry:
-            inferred_dim = int(entry["h_l0"].shape[-1])
-            break
+    inferred_dim: Optional[int] = probe_dim
+    # Guard against mixing 512-d unimolv1 and 768-d unimolv2 caches on --resume!
+    if cache and probe_dim is not None:
+        cached_dims = {
+            int(e["h_l0"].shape[-1])
+            for e in cache.values()
+            if isinstance(e, dict) and e.get("valid", True) and isinstance(e.get("h_l0"), torch.Tensor)
+        }
+        if cached_dims and probe_dim not in cached_dims:
+            print(
+                f"[unimol2] WARNING: existing cache dims {cached_dims} != active {active_model_name} dim {probe_dim}; "
+                "rebuilding cache cleanly to prevent mixed dimensions!",
+                file=sys.stderr,
+            )
+            cache = {}
+
+    todo = [m for m in mols if not _cache_entry_matches_mol(cache, m)]
+    if inferred_dim is None:
+        for entry in cache.values():
+            if entry.get("valid", True) and "h_l0" in entry:
+                inferred_dim = int(entry["h_l0"].shape[-1])
+                break
 
     n_ok = 0
     n_fail = 0
@@ -410,28 +495,67 @@ def extract_unimol2(
         n_atoms = len(mol["symbols"])
         heavy_idx = [i for i, z in enumerate(mol["atomic_numbers"]) if int(z) > 1]
         n_heavy = len(heavy_idx)
-        # Handle BOS/EOS wrapping or heavy-atom-only output (Uni-Mol2 strips hydrogens internally)
-        if a_np.shape[0] == n_atoms + 2:
-            a_np = a_np[1:-1]
-        elif a_np.shape[0] == n_atoms + 1:
-            a_np = a_np[1:]
-        elif a_np.shape[0] == n_heavy and n_heavy != n_atoms:
-            full_arr = np.zeros((n_atoms, a_np.shape[-1]), dtype=np.float32)
-            full_arr[heavy_idx] = a_np
-            a_np = full_arr
-        elif a_np.shape[0] == n_heavy + 2 and n_heavy != n_atoms:
-            full_arr = np.zeros((n_atoms, a_np.shape[-1]), dtype=np.float32)
-            full_arr[heavy_idx] = a_np[1:-1]
-            a_np = full_arr
-        elif a_np.shape[0] != n_atoms:
-            raise RuntimeError(
-                f"Uni-Mol2 atom count mismatch for '{mol['mol_id']}': got {a_np.shape[0]}, expected {n_atoms} (or {n_heavy} heavy)."
-            )
+        heavy_only = False
+
+        # Branch explicitly on probed model layout FIRST (fixes 1-H/2-H ambiguity on unimolv1 vs unimolv2!)
+        parsed_ok = False
+        if model_heavy_only is False:
+            exp_rows = n_atoms + (1 if model_has_cls else 0) + (1 if model_has_eos else 0)
+            if a_np.shape[0] == exp_rows:
+                sl_start = 1 if model_has_cls else 0
+                sl_end = -1 if model_has_eos else None
+                a_np = a_np[sl_start:sl_end]
+                heavy_only = False
+                parsed_ok = True
+        elif model_heavy_only is True:
+            exp_rows = n_heavy + (1 if model_has_cls else 0) + (1 if model_has_eos else 0)
+            if a_np.shape[0] == exp_rows:
+                sl_start = 1 if model_has_cls else 0
+                sl_end = -1 if model_has_eos else None
+                body = a_np[sl_start:sl_end]
+                if n_heavy != n_atoms:
+                    full_arr = np.zeros((n_atoms, body.shape[-1]), dtype=np.float32)
+                    full_arr[heavy_idx] = body
+                    a_np = full_arr
+                    heavy_only = True
+                else:
+                    a_np = body
+                    heavy_only = False
+                parsed_ok = True
+
+        if not parsed_ok:
+            # Generic fallback when probe wasn't decisive
+            if a_np.shape[0] == n_atoms:
+                heavy_only = False
+            elif a_np.shape[0] == n_atoms + 2:
+                a_np = a_np[1:-1]
+            elif a_np.shape[0] == n_atoms + 1:
+                a_np = a_np[1:]
+            elif a_np.shape[0] == n_heavy and n_heavy != n_atoms:
+                full_arr = np.zeros((n_atoms, a_np.shape[-1]), dtype=np.float32)
+                full_arr[heavy_idx] = a_np
+                a_np = full_arr
+                heavy_only = True
+            elif a_np.shape[0] == n_heavy + 2 and n_heavy != n_atoms:
+                full_arr = np.zeros((n_atoms, a_np.shape[-1]), dtype=np.float32)
+                full_arr[heavy_idx] = a_np[1:-1]
+                a_np = full_arr
+                heavy_only = True
+            elif a_np.shape[0] == n_heavy + 1 and n_heavy != n_atoms:
+                full_arr = np.zeros((n_atoms, a_np.shape[-1]), dtype=np.float32)
+                full_arr[heavy_idx] = a_np[1:]
+                a_np = full_arr
+                heavy_only = True
+            else:
+                raise RuntimeError(
+                    f"Uni-Mol2 atom count mismatch for '{mol['mol_id']}': got {a_np.shape[0]}, expected {n_atoms} (or {n_heavy} heavy)."
+                )
         inferred_dim = int(a_np.shape[-1])
         return {
             "h_l0": _to_fp16(torch.from_numpy(a_np)),
             "cls": _to_fp16(torch.from_numpy(c_np)),
             "coords": _to_fp32(torch.from_numpy(mol["coords"])),
+            "unimol_heavy_only": heavy_only,
             "valid": True,
         }
 
@@ -731,7 +855,7 @@ def extract_mace(
             "valid": False,
         }
 
-    todo = [m for m in mols if m["mol_id"] not in cache]
+    todo = [m for m in mols if not _cache_entry_matches_mol(cache, m)]
     valid_todo: List[Dict[str, Any]] = []
     n_unsupported = 0
     for m in todo:
@@ -765,14 +889,30 @@ def extract_mace(
         try:
             if len(chunk) > 1 and MaceBatch is not None:
                 from mace.data import AtomicData as MaceAtomicData, config_from_atoms as mace_config_from_atoms
-                data_items = [
-                    MaceAtomicData.from_config(
-                        mace_config_from_atoms(_make_atoms(m)),
-                        z_table=calc.z_table,
-                        cutoff=float(calc.r_max),
+                kspec = getattr(calc, "key_specification", None)
+                heads = getattr(calc, "heads", None)
+                head_name = getattr(calc, "head", None) or getattr(calc, "head_name", None) or (heads[0] if heads else None)
+                cfg_sig = inspect.signature(mace_config_from_atoms).parameters
+                ad_sig = inspect.signature(MaceAtomicData.from_config).parameters
+                data_items = []
+                for m in chunk:
+                    cfg_kw: Dict[str, Any] = {}
+                    if kspec is not None and "key_specification" in cfg_sig:
+                        cfg_kw["key_specification"] = kspec
+                    if head_name is not None and "head_name" in cfg_sig:
+                        cfg_kw["head_name"] = head_name
+                    ad_kw: Dict[str, Any] = {
+                        "z_table": calc.z_table,
+                        "cutoff": float(calc.r_max),
+                    }
+                    if "heads" in ad_sig and heads:
+                        ad_kw["heads"] = heads
+                    data_items.append(
+                        MaceAtomicData.from_config(
+                            mace_config_from_atoms(_make_atoms(m), **cfg_kw),
+                            **ad_kw,
+                        )
                     )
-                    for m in chunk
-                ]
                 batched = MaceBatch.from_data_list(data_items)
                 batch_dict = {
                     k: (v.float().to(dev) if isinstance(v, torch.Tensor) and v.is_floating_point() else (v.to(dev) if isinstance(v, torch.Tensor) else v))
@@ -782,15 +922,13 @@ def extract_mace(
                 single_b = calc._atoms_to_batch(_make_atoms(chunk[0]))
                 if hasattr(single_b, "to"):
                     single_b = single_b.to(dev)
-                if hasattr(single_b, "to_dict"):
-                    batch_dict = single_b.to_dict()
-                elif isinstance(single_b, dict):
-                    batch_dict = {
-                        k: (v.to(dev) if isinstance(v, torch.Tensor) else v)
-                        for k, v in single_b.items()
-                    }
-                else:
+                raw_dict = single_b.to_dict() if hasattr(single_b, "to_dict") else (single_b if isinstance(single_b, dict) else None)
+                if raw_dict is None:
                     raise RuntimeError(f"Unexpected MACE batch object type: {type(single_b)}")
+                batch_dict = {
+                    k: (v.float().to(dev) if isinstance(v, torch.Tensor) and v.is_floating_point() else (v.to(dev) if isinstance(v, torch.Tensor) else v))
+                    for k, v in raw_dict.items()
+                }
 
             try:
                 out = _forward_batch_dict(batch_dict, do_forces=compute_forces)
@@ -974,7 +1112,7 @@ def extract_aimnet2(
             "valid": False,
         }
 
-    todo = [m for m in mols if m["mol_id"] not in cache]
+    todo = [m for m in mols if not _cache_entry_matches_mol(cache, m)]
     n_ok = 0
     n_unsupported = 0
     n_fail = 0
@@ -1588,7 +1726,7 @@ def extract_pet_rho(
                         sp_t[at_i, ell] += raw_pow[s_idx]
             return out_list
 
-        todo = [m for m in mols if m["mol_id"] not in cache]
+        todo = [m for m in mols if not _cache_entry_matches_mol(cache, m)]
         n_ok = 0
         n_fail = 0
         pet_bs = 16 if dev in ("mps", "cuda") else 16
@@ -1706,7 +1844,7 @@ def extract_pet_rho(
 
     l1_sign_t = torch.tensor(l1_signs, dtype=torch.float32).view(1, 1, 3)
 
-    todo = [m for m in mols if m["mol_id"] not in cache]
+    todo = [m for m in mols if not _cache_entry_matches_mol(cache, m)]
     n_ok = 0
     n_fail = 0
 
@@ -1850,7 +1988,7 @@ def extract_uma_s(
 
     mols = load_molecules(molecules)
     cache = _load_existing_cache(out_path, resume=resume)
-    todo = [m for m in mols if m["mol_id"] not in cache]
+    todo = [m for m in mols if not _cache_entry_matches_mol(cache, m)]
 
     captured: Dict[str, torch.Tensor] = {}
     hook_handle = None
@@ -1938,6 +2076,174 @@ def extract_uma_s(
 
 
 # ==============================================================================
+# 6. ESM-2 Target Protein Sequence Extractor (Tier B1: Unseen-Target Homology)
+# ==============================================================================
+
+
+def extract_esm2_targets(
+    target_meta_path: Union[str, Path],
+    out_path: Union[str, Path],
+    model_name: str = "facebook/esm2_t33_650M_UR50D",
+    device: str = "cuda",
+    batch_size: int = 16,
+    resume: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Extract mean-pooled ESM-2 protein sequence embeddings for all resolved ChEMBL targets.
+
+    Reads `target_metadata.json` (`{target_chembl_id: {sequence, pref_name, ...}}`) and saves:
+      `{target_chembl_id: {"esm2": Tensor(D, fp16), "seq_len": int, "valid": bool}}`.
+    For long sequences (>1022 aa), averages head (512 aa) and tail (510 aa) chunks cleanly.
+    """
+    t0 = time.time()
+    dev = _resolve_device(device)
+    meta_p = Path(target_meta_path)
+    if not meta_p.exists():
+        raise FileNotFoundError(f"target_metadata.json not found at {meta_p}")
+    raw_targets: Dict[str, Dict[str, Any]] = json.loads(meta_p.read_text(encoding="utf-8"))
+    cache = _load_existing_cache(out_path, resume=resume)
+
+    # Check if all valid targets are already cached BEFORE loading 2.6 GB ESM-2 weights!
+    pending_seqs: List[Tuple[str, str]] = []
+    missing_seq_tids: List[str] = []
+    for tid, info in sorted(raw_targets.items()):
+        if tid in cache and cache[tid].get("valid", False) and isinstance(cache[tid].get("esm2"), torch.Tensor):
+            continue
+        seq = "".join(ch for ch in str((info or {}).get("sequence") or "").strip().upper() if ch.isalpha())
+        if len(seq) >= 10:
+            pending_seqs.append((tid, seq))
+        else:
+            missing_seq_tids.append(tid)
+
+    if not pending_seqs and cache:
+        existing_dim = next(
+            (int(v["esm2"].shape[-1]) for v in cache.values() if isinstance(v, dict) and v.get("valid", False) and isinstance(v.get("esm2"), torch.Tensor)),
+            1280,
+        )
+        for tid in missing_seq_tids:
+            if tid not in cache:
+                cache[tid] = {"esm2": torch.zeros((existing_dim,), dtype=torch.float16), "seq_len": 0, "valid": False}
+        print(f"[esm2] All {len(raw_targets)} targets already cached in {out_path} (dim={existing_dim}); skipping model load.")
+        return cache
+
+    from transformers import AutoModel, AutoTokenizer
+
+    use_bf16 = dev.startswith("cuda") and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    esm_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if dev.startswith("cuda") else torch.float32)
+
+    cand_models = [model_name, "facebook/esm2_t30_150M_UR50D", "facebook/esm2_t12_35M_UR50D"]
+    tok = None
+    esm = None
+    active_name = model_name
+    last_err: Optional[Exception] = None
+    for cand in dict.fromkeys(cand_models):
+        try:
+            tok = AutoTokenizer.from_pretrained(cand)
+            esm = AutoModel.from_pretrained(cand, dtype=esm_dtype).to(dev)
+            esm.eval()
+            active_name = cand
+            break
+        except Exception as err:
+            last_err = err
+            print(f"[esm2] Failed loading {cand} ({type(err).__name__}: {err}); trying smaller fallback.", file=sys.stderr)
+    if tok is None or esm is None:
+        raise RuntimeError(f"Could not load any ESM-2 model (last error: {last_err})")
+
+    embed_dim = int(getattr(esm.config, "hidden_size", 1280))
+    # Guard against mixed-dimension resume if model fell back to a different ESM-2 size!
+    cached_dims = {
+        int(v["esm2"].shape[-1])
+        for v in cache.values()
+        if isinstance(v, dict) and v.get("valid", False) and isinstance(v.get("esm2"), torch.Tensor)
+    }
+    if cached_dims and embed_dim not in cached_dims:
+        print(
+            f"[esm2] WARNING: cached dims {cached_dims} != active {active_name} dim {embed_dim}; rebuilding cleanly.",
+            file=sys.stderr,
+        )
+        cache = {}
+        pending_seqs = []
+        missing_seq_tids = []
+        for tid, info in sorted(raw_targets.items()):
+            seq = "".join(ch for ch in str((info or {}).get("sequence") or "").strip().upper() if ch.isalpha())
+            if len(seq) >= 10:
+                pending_seqs.append((tid, seq))
+            else:
+                missing_seq_tids.append(tid)
+
+    todo = pending_seqs
+    n_no_seq = len(missing_seq_tids)
+    for tid in missing_seq_tids:
+        cache[tid] = {
+            "esm2": torch.zeros((embed_dim,), dtype=torch.float16),
+            "seq_len": 0,
+            "valid": False,
+        }
+
+    print(f"[esm2] Model={active_name} (dim={embed_dim}) | encoding {len(todo)} targets (no_seq={n_no_seq}, cached={len(cache)-n_no_seq})")
+
+    def _encode_seqs(seqs: List[str]) -> torch.Tensor:
+        enc = tok(
+            seqs,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=1024,
+            add_special_tokens=True,
+        ).to(dev)
+        with torch.no_grad():
+            out = esm(**enc).last_hidden_state.float()  # (B, L, D)
+        mask = enc["attention_mask"].bool()
+        # Exclude BOS (pos 0) and EOS (last active pos) so pooling covers residues only
+        res_mask = mask.clone()
+        res_mask[:, 0] = False
+        lengths = mask.sum(dim=1)
+        for bi in range(res_mask.shape[0]):
+            L_bi = int(lengths[bi].item())
+            if L_bi >= 2:
+                res_mask[bi, L_bi - 1] = False
+        has_any = res_mask.any(dim=1)
+        res_mask = torch.where(has_any.unsqueeze(1), res_mask, mask)
+        denom = res_mask.sum(dim=1, keepdim=True).float().clamp_min(1.0)
+        return (out * res_mask.unsqueeze(-1).float()).sum(dim=1) / denom
+
+    n_ok = 0
+    for start in range(0, len(todo), max(1, batch_size)):
+        chunk = todo[start : start + batch_size]
+        # Handle >1022 aa proteins via head+tail mean
+        head_seqs = [s[:1022] if len(s) <= 1022 else s[:512] for _, s in chunk]
+        head_emb = _encode_seqs(head_seqs).cpu()
+        long_idx = [i for i, (_, s) in enumerate(chunk) if len(s) > 1022]
+        if long_idx:
+            tail_seqs = [chunk[i][1][-510:] for i in long_idx]
+            tail_emb = _encode_seqs(tail_seqs).cpu()
+            for loc, ci in enumerate(long_idx):
+                head_emb[ci] = 0.5 * (head_emb[ci] + tail_emb[loc])
+        for i, (tid, seq) in enumerate(chunk):
+            cache[tid] = {
+                "esm2": _to_fp16(head_emb[i]),
+                "seq_len": len(seq),
+                "valid": True,
+            }
+            n_ok += 1
+        if (start // max(1, batch_size)) % 20 == 0:
+            done = min(start + batch_size, len(todo))
+            print(f"[esm2] Encoded {done}/{len(todo)} targets ({time.time() - t0:.1f}s)")
+
+    meta = {
+        "encoder": "esm2_targets",
+        "model_name": active_name,
+        "embed_dim": embed_dim,
+        "device": dev,
+        "total_targets": len(raw_targets),
+        "newly_encoded_ok": n_ok,
+        "missing_sequence": n_no_seq,
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+    _save_cache_atomic(cache, out_path, meta)
+    return cache
+
+
+# ==============================================================================
 # CLI Entrypoint
 # ==============================================================================
 
@@ -1958,6 +2264,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "uma_s",
             "aimnet2",
             "pet_rho",
+            "esm2_targets",
             "verify_symmetry",
         ],
         help="Encoder extractor or symmetry verification suite to run.",
@@ -1966,7 +2273,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--molecules",
         type=str,
         default=None,
-        help="Path to canonical molecules.jsonl (required for all encoders except verify_symmetry).",
+        help="Path to canonical molecules.jsonl (or target_metadata.json when --encoder esm2_targets).",
     )
     parser.add_argument(
         "--out",
@@ -2038,6 +2345,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     if not args.molecules or not args.out:
         parser.error(f"--molecules and --out are required for --encoder {args.encoder}")
+
+    if args.encoder == "esm2_targets":
+        extract_esm2_targets(
+            target_meta_path=args.molecules,
+            out_path=args.out,
+            model_name=args.model_id or "facebook/esm2_t33_650M_UR50D",
+            device=dev,
+            batch_size=min(args.batch_size, 16),
+            resume=args.resume,
+        )
+        return
 
     mols = load_molecules(args.molecules, limit=args.limit)
     print(f"[encoders] Loaded {len(mols)} molecules from {args.molecules} -> encoder={args.encoder}, device={dev}")

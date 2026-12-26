@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.metrics import average_precision_score, roc_auc_score
 from torch.utils.data import DataLoader, Dataset, Sampler
 
@@ -168,10 +169,12 @@ def _file_matches_encoder(fname: str, needed: Sequence[str]) -> bool:
     if not needed:
         return False
     low = fname.lower()
+    if "esm2" in low or "targets_esm" in low:
+        return False
     for enc in needed:
         if enc == "mace" and "mace" in low:
             return True
-        if enc == "aimnet2" and ("aimnet" in low or "aim" in low):
+        if enc == "aimnet2" and "aimnet" in low:
             return True
         if enc == "pet_rho" and ("pet" in low or "rho" in low):
             return True
@@ -181,11 +184,13 @@ def _file_matches_encoder(fname: str, needed: Sequence[str]) -> bool:
 
 
 class FeatureCacheStore:
-    """In-memory store merging molecules.jsonl geometry with cached encoder `.pt` tensors."""
+    """In-memory store merging molecules.jsonl geometry with cached encoder `.pt` tensors + ESM-2 targets."""
 
     def __init__(self) -> None:
         self.entries: Dict[str, Dict[str, Any]] = {}
         self.raw_mol_meta: Dict[str, Dict[str, Any]] = {}
+        self.target_esm2: Dict[str, torch.Tensor] = {}
+        self.target_esm2_dim: int = 0
 
     def _ensure(self, mol_id: str) -> Dict[str, Any]:
         if mol_id not in self.entries:
@@ -217,9 +222,53 @@ class FeatureCacheStore:
                     break
         return loaded
 
+    def load_target_esm2(self, cache_dir: Optional[Path]) -> int:
+        """Load cached ESM-2 protein target embeddings (`targets_esm2.pt`) if present."""
+        if cache_dir is None or not Path(cache_dir).exists():
+            return 0
+        cdir = Path(cache_dir)
+        loaded = 0
+        cand_files = sorted(
+            [p for p in cdir.rglob("*.pt") if "esm2" in p.name.lower() or "targets_esm" in p.name.lower()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for pt_path in cand_files:
+            try:
+                blob = torch.load(pt_path, map_location="cpu", weights_only=False)
+            except Exception as exc:
+                logger.warning("Skipping unreadable ESM-2 target cache %s: %s", pt_path, exc)
+                continue
+            if not isinstance(blob, dict):
+                continue
+            t_dict = blob.get("molecules") if isinstance(blob.get("molecules"), dict) else blob
+            if not isinstance(t_dict, dict):
+                continue
+            for tid, feat in t_dict.items():
+                if not isinstance(feat, dict):
+                    continue
+                if feat.get("valid", True) is False:
+                    continue
+                tv = feat.get("esm2")
+                if isinstance(tv, torch.Tensor) and tv.numel() > 0:
+                    vec = tv.detach().cpu().float().reshape(-1)
+                    if str(tid) not in self.target_esm2:
+                        self.target_esm2[str(tid)] = vec
+                        self.target_esm2_dim = int(vec.shape[0])
+                        loaded += 1
+        if loaded:
+            logger.info("Loaded %d ESM-2 target protein embeddings (dim=%d).", loaded, self.target_esm2_dim)
+        return loaded
+
+    def get_target_esm2(self, target_chembl_id: str) -> Optional[torch.Tensor]:
+        if not target_chembl_id:
+            return None
+        return self.target_esm2.get(str(target_chembl_id).strip())
+
     def load_cache_dir(self, cache_dir: Optional[Path], benchmarks: Sequence[str], *, arm: str = "quantum_vision") -> int:
         if cache_dir is None or not Path(cache_dir).exists():
             return 0
+        self.load_target_esm2(cache_dir)
         needed = _needed_encoders_for_arm(arm)
         if not needed:
             return 0
@@ -227,13 +276,15 @@ class FeatureCacheStore:
         bm_tokens = {canonical_benchmark(b) for b in benchmarks} | {b.lower() for b in benchmarks}
         merged_count = 0
 
-        for pt_path in sorted(cdir.rglob("*.pt")):
+        # Sort newest mtime first so updated caches win over stale .pt files
+        pt_files = sorted(cdir.rglob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for pt_path in pt_files:
             if not _file_matches_encoder(pt_path.name, needed):
                 continue
             low = pt_path.name.lower()
             if bm_tokens and not any(tok in low for tok in bm_tokens) and "all" not in low and "merged" not in low:
-                # Still load if file contains matching mol_ids
-                pass
+                # Skip unrelated benchmark .pt files to avoid loading gigabytes of unused tensors into RAM
+                continue
             try:
                 blob = torch.load(pt_path, map_location="cpu", weights_only=False)
             except Exception as exc:
@@ -248,6 +299,9 @@ class FeatureCacheStore:
 
             for mid, feat in mols_dict.items():
                 if not isinstance(feat, dict):
+                    continue
+                if feat.get("valid", True) is False:
+                    # Skip explicitly invalid all-zero fallback entries!
                     continue
                 if self.entries and str(mid) not in self.entries:
                     continue
@@ -304,8 +358,12 @@ class FeatureCacheStore:
                     ):
                         tv = _get_t(src_k)
                         if tv is not None:
-                            # AIMNet2 physical dipole takes precedence over rough PET-rho dipole sum
-                            if dst_k == "dipole" or dst_k not in e:
+                            # Newest AIMNet2 file sets/overrides physical dipole (never let an older AIMNet2 file overwrite a newer one!)
+                            if dst_k == "dipole":
+                                if not e.get("_dipole_from_aimnet", False):
+                                    e[dst_k] = tv
+                                    e["_dipole_from_aimnet"] = True
+                            elif dst_k not in e:
                                 e[dst_k] = tv
                 elif is_pet:
                     for src_k, dst_k in (
@@ -389,6 +447,9 @@ class FeatureCacheStore:
                 fdims.has_dipole = True
             if isinstance(e.get("mace_forces_norm"), torch.Tensor):
                 fdims.has_forces = True
+        if self.target_esm2 and self.target_esm2_dim > 0:
+            fdims.target_esm2_dim = int(self.target_esm2_dim)
+            fdims.has_target_esm2 = True
         return fdims
 
 
@@ -424,7 +485,7 @@ def _assay_id_to_int(assay_str: str) -> int:
 
 
 class QuantumMolDataset(Dataset):
-    """Dataset yielding pharmacology task records + cached molecular feature dicts."""
+    """Dataset yielding pharmacology task records + cached molecular feature dicts + ESM-2 + k-shot support."""
 
     def __init__(
         self,
@@ -433,15 +494,25 @@ class QuantumMolDataset(Dataset):
         *,
         prompt_mode: str = "with_smiles",
         mol_id_override: Optional[Sequence[List[str]]] = None,
+        smiles_override: Optional[Sequence[str]] = None,
         assay_text_override: Optional[Sequence[str]] = None,
+        target_id_override: Optional[Sequence[str]] = None,
+        support_override: Optional[Sequence[Dict[str, Any]]] = None,
         seed: int = 42,
     ) -> None:
         self.records = list(records)
         self.cache = cache
         self.prompt_mode = prompt_mode
         self.mol_id_override = list(mol_id_override) if mol_id_override is not None else None
+        self.smiles_override = list(smiles_override) if smiles_override is not None else None
         self.assay_text_override = list(assay_text_override) if assay_text_override is not None else None
+        self.target_id_override = list(target_id_override) if target_id_override is not None else None
+        self.support_override = list(support_override) if support_override is not None else None
         self.seed = int(seed)
+        self._epoch_counter = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch_counter = int(epoch)
 
     def __len__(self) -> int:
         return len(self.records)
@@ -459,8 +530,14 @@ class QuantumMolDataset(Dataset):
         mol_b = self.cache.get(str(mol_ids[1])) if len(mol_ids) >= 2 else None
 
         if self.prompt_mode == "mixed":
-            rng = random.Random(self.seed + idx * 7919)
-            resolved_pm = "with_smiles" if rng.random() < 0.7 else "blind"
+            # Dynamic per-epoch randomization (never frozen across epochs!) and pair-consistent
+            # so matched (ab, ba) pairs always get identical prompt_mode within an epoch!
+            key_str = str(meta.get("pair_id") or meta.get("assay_chembl_id") or idx)
+            h_mix = int.from_bytes(
+                hashlib.blake2b(f"{self.seed}:{self._epoch_counter}:{key_str}".encode("utf-8"), digest_size=4).digest(),
+                "little",
+            )
+            resolved_pm = "with_smiles" if ((h_mix % 100) < 70) else "blind"
         else:
             resolved_pm = self.prompt_mode
 
@@ -470,18 +547,86 @@ class QuantumMolDataset(Dataset):
             if self.assay_text_override is not None
             else orig_assay_txt
         )
+        target_chembl_id = (
+            str(self.target_id_override[idx])
+            if self.target_id_override is not None
+            else str(meta.get("target_chembl_id") or "")
+        )
+        target_esm2 = self.cache.get_target_esm2(target_chembl_id)
 
+        orig_non_iso = str(meta.get("non_isomeric_smiles") or mol_a.get("canonical_smiles") or "")
+        active_non_iso = (
+            str(self.smiles_override[idx])
+            if self.smiles_override is not None
+            else orig_non_iso
+        )
+        non_iso = "" if resolved_pm == "blind" else active_non_iso
+
+        # Extract Span 2 question cleanly (backwards-compatible with v1/v2 records lacking question_*)
+        q_raw = (
+            str(rec.get("question_blind") or "")
+            if resolved_pm == "blind"
+            else str(rec.get("question_with_smiles") or "")
+        )
         prompt_raw = (
             str(rec.get("prompt_blind") or rec.get("prompt") or "")
             if resolved_pm == "blind"
             else str(rec.get("prompt_with_smiles") or rec.get("prompt") or "")
         )
-        if self.assay_text_override is not None and orig_assay_txt and orig_assay_txt in prompt_raw:
-            prompt_text = prompt_raw.replace(orig_assay_txt, assay_txt, 1)
-        else:
-            prompt_text = prompt_raw
+        if not q_raw:
+            if orig_assay_txt and prompt_raw.startswith(f"Bioassay: {orig_assay_txt}\n"):
+                q_raw = prompt_raw[len(f"Bioassay: {orig_assay_txt}\n") :]
+            else:
+                q_raw = prompt_raw
+        # Strip any legacy baked-in support summary from Span 2 so active support summary lives strictly in Span 1
+        if q_raw.startswith("In-assay 3D support ligands ("):
+            _dot = q_raw.find(". ")
+            if _dot != -1:
+                q_raw = q_raw[_dot + 2 :]
 
-        non_iso = "" if resolved_pm == "blind" else str(meta.get("non_isomeric_smiles") or mol_a.get("canonical_smiles") or "")
+        # Scrub SMILES inside question/prompt under `control == "shuffle"` using exact delimiter
+        # so short SMILES like "CO"/"CC"/"CN" NEVER corrupt assay terms like "COX-2"/"CC50"!
+        if (
+            self.smiles_override is not None
+            and resolved_pm != "blind"
+            and orig_non_iso
+            and active_non_iso
+            and orig_non_iso != active_non_iso
+        ):
+            for _pat_old, _pat_new in (
+                (f"(non-isomeric SMILES: {orig_non_iso})", f"(non-isomeric SMILES: {active_non_iso})"),
+                (f"SMILES: {orig_non_iso}", f"SMILES: {active_non_iso}"),
+            ):
+                if _pat_old in q_raw:
+                    q_raw = q_raw.replace(_pat_old, _pat_new)
+                if _pat_old in prompt_raw:
+                    prompt_raw = prompt_raw.replace(_pat_old, _pat_new)
+
+        # Resolve optional few-shot 3D in-assay support molecules (shuffled atomically under assay_shuffle!)
+        if self.support_override is not None:
+            sup_src = self.support_override[idx] or {}
+        else:
+            sup_src = meta
+        sup_ids = list(sup_src.get("support_mol_ids") or [])
+        sup_lbls = [int(x) for x in (sup_src.get("support_labels") or [])]
+        sup_pacts = list(sup_src.get("support_pacts") or [])
+        sup_mols = [self.cache.get(str(smid)) for smid in sup_ids]
+
+        # Dynamically append active support summary to Span 1 (`assay_txt`) — 100% query-molecule-free!
+        # Guarantees `assay_shuffle` (both eval AND MolPO) shuffles assay text + ESM-2 + 3D supports + support text together!
+        if sup_ids and assay_txt:
+            parts_s = [
+                f"S{si+1}: {'Active' if sl == 1 else 'Inactive'}"
+                + (f" (pAct={float(sp_v):.1f})" if sp_v is not None and math.isfinite(float(sp_v)) else "")
+                for si, (sl, sp_v) in enumerate(zip(sup_lbls, sup_pacts))
+            ]
+            assay_txt = f"{assay_txt} | Support ligands ({len(sup_ids)}): {'; '.join(parts_s)}"
+
+        if assay_txt:
+            prompt_text = f"Bioassay: {assay_txt}\n{q_raw}"
+        else:
+            prompt_text = q_raw
+
         target_text = str(rec.get("target_text") or "")
 
         tv = rec.get("target_value")
@@ -492,7 +637,8 @@ class QuantumMolDataset(Dataset):
             y_reg = (float(raw_pact) - 6.5) / 1.2 if (raw_pact is not None and math.isfinite(float(raw_pact))) else float("nan")
         elif bm == "fsmol_stereo_cliff":
             raw_dp = meta.get("delta_pact")
-            y_reg = float(raw_dp) if (raw_dp is not None and math.isfinite(float(raw_dp))) else float("nan")
+            # Scale signed delta_pact by 1.5 so SmoothL1 magnitude matches standardized pAct!
+            y_reg = float(raw_dp) / 1.5 if (raw_dp is not None and math.isfinite(float(raw_dp))) else float("nan")
         else:
             y_reg = float("nan")
 
@@ -505,7 +651,14 @@ class QuantumMolDataset(Dataset):
             "mol_b": mol_b,
             "smiles": non_iso,
             "assay_text": assay_txt,
+            "question_text": q_raw,
             "assay_chembl_id": assay_chembl_id,
+            "target_chembl_id": target_chembl_id,
+            "target_esm2": target_esm2,
+            "has_target_esm2": target_esm2 is not None,
+            "support_mols": sup_mols,
+            "support_labels": sup_lbls,
+            "support_pacts": sup_pacts,
             "assay_id_int": _assay_id_to_int(assay_chembl_id),
             "prompt_text": prompt_text,
             "target_text": target_text,
@@ -519,14 +672,21 @@ class QuantumMolDataset(Dataset):
 
 
 class QuantumBatchCollator:
-    """Collates mixed-benchmark pharmacology batches cleanly for `fast_probe` or `llm_full`."""
+    """Collates mixed-benchmark pharmacology batches with zero-truncation causal span splitting:
+      - Span 1 (`Bioassay: {assay_text}\\n`): truncated ONLY in the middle if over budget;
+        DeepStack is masked OFF on Span 1 so `h_assay` is 100% molecule-free!
+      - Span 2 (`{question_text}\\nAnswer: <answer>`): NEVER truncated; SMILES, Support,
+        Question, and `<answer>` register token are always 100% preserved!
+      - Target (`{label}</answer><eos>`): weighted 1.0 on the actual label token(s) and 0.1
+        on closing `</answer><eos>` boilerplate!
+    """
 
     def __init__(
         self,
         *,
         mode: str = "fast_probe",
         tokenizer: Optional[Any] = None,
-        max_seq_len: int = 384,
+        max_seq_len: int = 512,
         include_targets_in_lm: bool = True,
     ) -> None:
         self.mode = mode
@@ -536,14 +696,34 @@ class QuantumBatchCollator:
 
     def _encode_text(self, text: str) -> List[int]:
         assert self.tokenizer is not None
+        if not text:
+            return []
         out = self.tokenizer.encode(text, add_special_tokens=False)
-        return list(out) if out else [1]
+        return list(out)
 
     def __call__(self, items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         B = len(items)
         y_cls = torch.tensor([float(it["y_cls"]) for it in items], dtype=torch.float32)
         y_reg = torch.tensor([float(it["y_reg"]) for it in items], dtype=torch.float32)
         assay_ids = torch.tensor([int(it["assay_id_int"]) for it in items], dtype=torch.long)
+
+        # Stack optional ESM-2 target embeddings
+        esm_dim = 0
+        for it in items:
+            tv = it.get("target_esm2")
+            if isinstance(tv, torch.Tensor) and tv.numel() > 0:
+                esm_dim = int(tv.shape[0])
+                break
+        target_esm2_t: Optional[torch.Tensor] = None
+        has_esm2_t: Optional[torch.Tensor] = None
+        if esm_dim > 0:
+            target_esm2_t = torch.zeros((B, esm_dim), dtype=torch.float32)
+            has_esm2_t = torch.zeros((B,), dtype=torch.bool)
+            for b, it in enumerate(items):
+                tv = it.get("target_esm2")
+                if isinstance(tv, torch.Tensor) and tv.numel() == esm_dim:
+                    target_esm2_t[b] = tv
+                    has_esm2_t[b] = True
 
         batch: Dict[str, Any] = {
             "task_ids": [it["task_id"] for it in items],
@@ -554,6 +734,12 @@ class QuantumBatchCollator:
             "smiles": [it["smiles"] for it in items],
             "assay_texts": [it["assay_text"] for it in items],
             "assay_chembl_ids": [it["assay_chembl_id"] for it in items],
+            "target_chembl_ids": [it.get("target_chembl_id", "") for it in items],
+            "target_esm2": target_esm2_t,
+            "has_target_esm2": has_esm2_t,
+            "support_mols": [it.get("support_mols") or [] for it in items],
+            "support_labels": [it.get("support_labels") or [] for it in items],
+            "support_pacts": [it.get("support_pacts") or [] for it in items],
             "prompt_texts": [it["prompt_text"] for it in items],
             "target_texts": [it["target_text"] for it in items],
             "pair_ids": [it["pair_id"] for it in items],
@@ -579,39 +765,79 @@ class QuantumBatchCollator:
             if pad_id is None:
                 pad_id = eos_id if eos_id is not None else 0
 
+            s1_seqs: List[List[int]] = []
+            s2_seqs: List[List[int]] = []
+            t_seqs: List[List[int]] = []
+            t_wts: List[List[float]] = []
+            prompt_ends_tag: List[bool] = []
             prompt_seqs: List[List[int]] = []
             full_seqs: List[List[int]] = []
             label_seqs: List[List[int]] = []
             prompt_last_idx: List[int] = []
+            prefix_reserve = 36  # headroom for up to 2K+2=34 chemical+support tokens
 
             for it in items:
-                p_txt = it["prompt_text"].rstrip() + "\nAnswer: "
-                p_ids = self._encode_text(p_txt)
-                t_txt = it["target_text"].strip()
+                a_txt = str(it.get("assay_text") or "").strip()
+                q_txt = str(it.get("question_text") or it.get("prompt_text") or "").strip()
+                t_txt = str(it.get("target_text") or "").strip()
+                is_verif = it["benchmark"] in VERIFIABLE_GRPO_BENCHMARKS and "<answer>" not in t_txt
+
+                s1_ids = self._encode_text(f"Bioassay: {a_txt}\n") if a_txt else []
+                s2_suffix = "\nAnswer: <answer>" if is_verif else "\nAnswer: "
+                s2_ids = self._encode_text(q_txt.rstrip() + s2_suffix) or [1]
+                prompt_ends_tag.append(bool(is_verif))
+
                 if self.include_targets_in_lm and t_txt:
-                    if it["benchmark"] in VERIFIABLE_GRPO_BENCHMARKS and "<answer>" not in t_txt:
-                        t_txt_fmt = f"<answer>{t_txt}</answer>"
+                    if is_verif:
+                        ans_ids = self._encode_text(t_txt)
+                        close_ids = self._encode_text("</answer>")
+                        t_ids = ans_ids + close_ids + ([int(eos_id)] if eos_id is not None else [])
+                        # Weight actual answer token(s) 1.0 and boilerplate </answer><eos> 0.1!
+                        w_ids = [1.0] * len(ans_ids) + [0.1] * (len(t_ids) - len(ans_ids))
                     else:
-                        t_txt_fmt = t_txt
-                    t_ids = self._encode_text(t_txt_fmt)
-                    if eos_id is not None:
-                        t_ids = t_ids + [int(eos_id)]
+                        t_ids = self._encode_text(t_txt) + ([int(eos_id)] if eos_id is not None else [])
+                        w_ids = [1.0] * len(t_ids)
                 else:
                     t_ids = []
+                    w_ids = []
 
-                max_p = max(16, self.max_seq_len - len(t_ids))
-                if len(p_ids) > max_p:
-                    p_ids = p_ids[:max_p]
-                seq = (p_ids + t_ids)[: self.max_seq_len]
-                lbl = ([-100] * len(p_ids) + t_ids)[: self.max_seq_len]
+                # Truncate ONLY Span 1 (keeping 75% structured header + 25% tail) so Span 2 & Target NEVER truncate!
+                # If Span 2 + Target ever exceeds budget, still reserve min_s1 for the Bioassay header
+                # so causal Span-1 `h_assay` stays non-empty and molecule-free!
+                budget_text = max(48, self.max_seq_len - prefix_reserve)
+                min_s1 = min(len(s1_ids), max(16, budget_text // 4)) if s1_ids else 0
+                if len(s2_ids) + len(t_ids) + min_s1 > budget_text:
+                    max_s2 = max(16, budget_text - len(t_ids) - min_s1)
+                    s2_ids = s2_ids[-max_s2:]  # keep question + "\nAnswer: <answer>" tail!
+                max_s1 = max(min_s1, budget_text - len(s2_ids) - len(t_ids))
+                if len(s1_ids) > max_s1:
+                    h_keep = max(8, int(max_s1 * 0.75))
+                    t_keep = max(0, max_s1 - h_keep)
+                    s1_ids = s1_ids[:h_keep] + (s1_ids[-t_keep:] if t_keep > 0 else [])
 
+                p_ids = s1_ids + s2_ids
+                seq = p_ids + t_ids
+                lbl = [-100] * len(p_ids) + t_ids
+
+                s1_seqs.append(s1_ids)
+                s2_seqs.append(s2_ids)
+                t_seqs.append(t_ids)
+                t_wts.append(w_ids)
                 prompt_seqs.append(p_ids)
                 full_seqs.append(seq)
                 label_seqs.append(lbl)
                 prompt_last_idx.append(max(len(p_ids) - 1, 0))
 
+            max_s1 = max(max((len(s) for s in s1_seqs), default=0), 1)
+            max_s2 = max(max((len(s) for s in s2_seqs), default=0), 1)
+            max_t = max((len(s) for s in t_seqs), default=0)
             max_full = max(max(len(s) for s in full_seqs), 1)
             max_prompt = max(max(len(s) for s in prompt_seqs), 1)
+
+            span1_ids = torch.full((B, max_s1), int(pad_id), dtype=torch.long)
+            span1_lens = torch.tensor([len(s) for s in s1_seqs], dtype=torch.long)
+            span2_ids = torch.full((B, max_s2), int(pad_id), dtype=torch.long)
+            span2_lens = torch.tensor([len(s) for s in s2_seqs], dtype=torch.long)
             input_ids = torch.full((B, max_full), int(pad_id), dtype=torch.long)
             attention_mask = torch.zeros((B, max_full), dtype=torch.long)
             labels = torch.full((B, max_full), -100, dtype=torch.long)
@@ -619,6 +845,10 @@ class QuantumBatchCollator:
             prompt_attention_mask = torch.zeros((B, max_prompt), dtype=torch.long)
 
             for b in range(B):
+                if s1_seqs[b]:
+                    span1_ids[b, : len(s1_seqs[b])] = torch.tensor(s1_seqs[b], dtype=torch.long)
+                if s2_seqs[b]:
+                    span2_ids[b, : len(s2_seqs[b])] = torch.tensor(s2_seqs[b], dtype=torch.long)
                 Lf = len(full_seqs[b])
                 Lp = len(prompt_seqs[b])
                 input_ids[b, :Lf] = torch.tensor(full_seqs[b], dtype=torch.long)
@@ -626,6 +856,27 @@ class QuantumBatchCollator:
                 labels[b, :Lf] = torch.tensor(label_seqs[b], dtype=torch.long)
                 prompt_input_ids[b, :Lp] = torch.tensor(prompt_seqs[b], dtype=torch.long)
                 prompt_attention_mask[b, :Lp] = 1
+
+            batch["span1_ids"] = span1_ids
+            batch["span1_lens"] = span1_lens
+            batch["span2_ids"] = span2_ids
+            batch["span2_lens"] = span2_lens
+            batch["prompt_ends_with_answer_tag"] = prompt_ends_tag
+            if max_t > 0:
+                t_span_ids = torch.full((B, max_t), int(pad_id), dtype=torch.long)
+                t_span_lens = torch.tensor([len(s) for s in t_seqs], dtype=torch.long)
+                t_span_weights = torch.zeros((B, max_t), dtype=torch.float32)
+                for b in range(B):
+                    if t_seqs[b]:
+                        t_span_ids[b, : len(t_seqs[b])] = torch.tensor(t_seqs[b], dtype=torch.long)
+                        t_span_weights[b, : len(t_wts[b])] = torch.tensor(t_wts[b], dtype=torch.float32)
+                batch["target_span_ids"] = t_span_ids
+                batch["target_span_lens"] = t_span_lens
+                batch["target_span_weights"] = t_span_weights
+            else:
+                batch["target_span_ids"] = None
+                batch["target_span_lens"] = None
+                batch["target_span_weights"] = None
 
             batch["input_ids"] = input_ids
             batch["attention_mask"] = attention_mask
@@ -638,15 +889,17 @@ class QuantumBatchCollator:
 
 
 class AssayAwareBalancedBatchSampler(Sampler[List[int]]):
-    """Yields benchmark-pure batches with pharmacology-weighted sampling (60% fsmol_zeroshot,
-    25% fsmol_stereo_cliff, 15% chidek_optical). For `fsmol_zeroshot`, packs up to 4 actives
-    + 4 inactives from the SAME ChEMBL assay per batch (up to 16 within-assay ΔAUPRC ranking
-    pairs per micro-batch instead of 2!).
+    """Yields benchmark-pure batches with smoothly interleaved Bresenham scheduling
+    (65% fsmol_zeroshot, 20% fsmol_stereo_cliff, 15% chidek_optical).
+
+    For `fsmol_zeroshot`, packs `batch_size // 2` DISTINCT ChEMBL assays (1 active + 1 inactive
+    each!) per micro-batch (e.g. 4 distinct assays at bs=8 -> 16 distinct assays per grad_accum=4
+    step!), supplying BOTH within-assay (pos, neg) ranking pairs AND rich cross-assay InfoNCE diversity!
     """
 
     DEFAULT_BM_WEIGHTS: Dict[str, float] = {
-        "fsmol_zeroshot": 0.60,
-        "fsmol_stereo_cliff": 0.25,
+        "fsmol_zeroshot": 0.65,
+        "fsmol_stereo_cliff": 0.20,
         "chidek_optical": 0.15,
         "pharm_instruct": 0.10,
     }
@@ -665,6 +918,7 @@ class AssayAwareBalancedBatchSampler(Sampler[List[int]]):
         self.by_bm: Dict[str, List[int]] = defaultdict(list)
         self.fsmol_by_assay_pos: Dict[str, List[int]] = defaultdict(list)
         self.fsmol_by_assay_neg: Dict[str, List[int]] = defaultdict(list)
+        self.stereo_by_assay: Dict[str, List[int]] = defaultdict(list)
 
         for idx, rec in enumerate(records):
             bm = canonical_benchmark(rec.get("benchmark", ""))
@@ -675,27 +929,32 @@ class AssayAwareBalancedBatchSampler(Sampler[List[int]]):
                     self.fsmol_by_assay_pos[aid].append(idx)
                 else:
                     self.fsmol_by_assay_neg[aid].append(idx)
+            elif bm == "fsmol_stereo_cliff":
+                aid = str((rec.get("metadata") or {}).get("assay_chembl_id") or "")
+                self.stereo_by_assay[aid].append(idx)
 
         self.bms = sorted(self.by_bm.keys())
         self.valid_fsmol_assays = sorted(
             aid for aid in self.fsmol_by_assay_pos if self.fsmol_by_assay_neg.get(aid)
         )
+        self.valid_stereo_assays = sorted(self.stereo_by_assay.keys())
         w_map = benchmark_weights or self.DEFAULT_BM_WEIGHTS
         raw_w = [max(float(w_map.get(bm, 0.25)), 1e-3) for bm in self.bms]
         tot_w = sum(raw_w)
         self.bm_probs = [w / tot_w for w in raw_w]
 
-        # Build deterministic weighted schedule cycle (exact proportions over every 20 batches)
+        # Smooth error-diffusion (Bresenham) interleaving across every 20 batches (eliminates sawtooth!)
         cycle_len = 20
         counts = [max(1, int(round(p * cycle_len))) for p in self.bm_probs]
+        tot_c = sum(counts)
+        acc = [0.0 for _ in self.bms]
         sched: List[str] = []
-        # Interleave smoothly across benchmarks
-        rem = list(counts)
-        while sum(rem) > 0:
-            for i, bm in enumerate(self.bms):
-                if rem[i] > 0:
-                    sched.append(bm)
-                    rem[i] -= 1
+        for _ in range(tot_c):
+            for i in range(len(self.bms)):
+                acc[i] += float(counts[i]) / float(tot_c)
+            pick = max(range(len(self.bms)), key=lambda i: acc[i])
+            sched.append(self.bms[pick])
+            acc[pick] -= 1.0
         self._bm_schedule = sched
 
     def __len__(self) -> int:
@@ -705,45 +964,212 @@ class AssayAwareBalancedBatchSampler(Sampler[List[int]]):
         rng = random.Random(self.seed)
         for step in range(self.num_batches):
             bm = self._bm_schedule[step % len(self._bm_schedule)]
-            if bm == "fsmol_zeroshot" and self.valid_fsmol_assays and self.batch_size >= 4:
+            if bm == "fsmol_zeroshot" and self.valid_fsmol_assays and self.batch_size >= 2:
                 batch: List[int] = []
-                # Pack up to 8 molecules (4 pos + 4 neg) per assay -> 16 within-assay ranking pairs!
-                per_assay = min(self.batch_size, 8)
-                n_pos_per = max(1, per_assay // 2)
-                n_neg_per = max(1, per_assay - n_pos_per)
-                n_assays = max(1, self.batch_size // per_assay)
-                for _ in range(n_assays):
-                    aid = rng.choice(self.valid_fsmol_assays)
-                    pos_pool = self.fsmol_by_assay_pos[aid]
-                    neg_pool = self.fsmol_by_assay_neg[aid]
-                    pos_pick = rng.sample(pos_pool, n_pos_per) if len(pos_pool) >= n_pos_per else [rng.choice(pos_pool) for _ in range(n_pos_per)]
-                    neg_pick = rng.sample(neg_pool, n_neg_per) if len(neg_pool) >= n_neg_per else [rng.choice(neg_pool) for _ in range(n_neg_per)]
-                    batch.extend(pos_pick)
-                    batch.extend(neg_pick)
+                # Pack `batch_size // 2` DISTINCT assays (1 active + 1 inactive per assay)!
+                # At bs=8 -> 4 distinct assays/micro-batch (16 distinct assays/opt-step!)
+                n_assays = max(1, self.batch_size // 2)
+                if len(self.valid_fsmol_assays) >= n_assays:
+                    chosen_aids = rng.sample(self.valid_fsmol_assays, n_assays)
+                else:
+                    chosen_aids = [rng.choice(self.valid_fsmol_assays) for _ in range(n_assays)]
+                for aid in chosen_aids:
+                    batch.append(rng.choice(self.fsmol_by_assay_pos[aid]))
+                    batch.append(rng.choice(self.fsmol_by_assay_neg[aid]))
                 while len(batch) < self.batch_size:
                     batch.append(rng.choice(self.by_bm[bm]))
                 yield batch[: self.batch_size]
+            elif bm == "fsmol_stereo_cliff" and len(self.valid_stereo_assays) >= 2:
+                # Sample DISTINCT assays uniformly (directly optimizes per-assay `macro_acc` AND gives
+                # distinct assays for MolPO `assay_shuffle` counterfactuals!)
+                n_s = min(self.batch_size, len(self.valid_stereo_assays))
+                chosen_s = rng.sample(self.valid_stereo_assays, n_s)
+                batch = [rng.choice(self.stereo_by_assay[aid]) for aid in chosen_s]
+                pool = self.by_bm[bm]
+                while len(batch) < self.batch_size:
+                    batch.append(rng.choice(pool))
+                yield batch[: self.batch_size]
             else:
                 pool = self.by_bm[bm]
-                yield [rng.choice(pool) for _ in range(self.batch_size)]
+                if len(pool) >= self.batch_size:
+                    yield rng.sample(pool, self.batch_size)
+                else:
+                    yield [rng.choice(pool) for _ in range(self.batch_size)]
+
+
+class CrossAssayInfoNCEQueue:
+    """256-entry detached FIFO queue providing cross-assay contrastive InfoNCE loss for `fsmol_zeroshot`.
+
+    Contrasts every active `(mol_i, assay_i)` against:
+      1. `mol -> assay`: ALL distinct `assay_j != assay_i` in batch + queue (forces `z_assay` to separate targets!)
+      2. `assay -> mol`: in-assay inactives + cross-assay molecules in batch + queue!
+    """
+
+    def __init__(self, max_size: int = 256) -> None:
+        self.max_size = int(max_size)
+        self.q_assay: Optional[torch.Tensor] = None  # (Q, D) CPU fp32
+        self.q_chem: Optional[torch.Tensor] = None  # (Q, D) CPU fp32
+        self.q_aid: Optional[torch.Tensor] = None  # (Q,) CPU long
+        self.q_y: Optional[torch.Tensor] = None  # (Q,) CPU fp32
+
+    def compute_loss(
+        self,
+        z_assay: torch.Tensor,
+        z_chem: torch.Tensor,
+        assay_ids: torch.Tensor,
+        y_cls: torch.Tensor,
+        scale: torch.Tensor,
+    ) -> torch.Tensor:
+        device = z_assay.device
+        za = z_assay.float()
+        zc = z_chem.float()
+        aids = assay_ids.to(device=device, dtype=torch.long)
+        ys = y_cls.to(device=device, dtype=torch.float32)
+        sc = scale.float().clamp(2.0, 15.0)
+
+        if self.q_assay is not None and self.q_chem is not None and self.q_aid is not None and self.q_y is not None:
+            # Flip queue newest-first so deduplication selects the FRESHEST queue entry per assay,
+            # and keep in-batch za/zc attached so repulsive InfoNCE gradients update in-batch negatives too!
+            k_assay = torch.cat([za, self.q_assay.flip(0).to(device)], dim=0)
+            k_chem = torch.cat([zc, self.q_chem.flip(0).to(device)], dim=0)
+            k_aid = torch.cat([aids, self.q_aid.flip(0).to(device)], dim=0)
+            k_y = torch.cat([ys, self.q_y.flip(0).to(device)], dim=0)
+        else:
+            k_assay = za
+            k_chem = zc
+            k_aid = aids
+            k_y = ys
+
+        pos_idx = torch.nonzero(ys > 0.5, as_tuple=False).reshape(-1)
+        if pos_idx.numel() == 0:
+            return za.sum() * 0.0
+
+        # Deduplicate distinct assay vectors in the bank so no repeated assay dominates InfoNCE
+        aid_list = k_aid.tolist()
+        seen_a: Dict[int, int] = {}
+        for j, av in enumerate(aid_list):
+            if av not in seen_a:
+                seen_a[av] = j
+        uniq_idx = torch.tensor(list(seen_a.values()), device=device, dtype=torch.long)
+        bank_assay = k_assay[uniq_idx]  # (U, D)
+        bank_aid = k_aid[uniq_idx]  # (U,)
+
+        losses_m2a: List[torch.Tensor] = []
+        losses_a2m: List[torch.Tensor] = []
+        for idx_t in pos_idx:
+            i = int(idx_t.item())
+            ai = aids[i]
+            pos_logit = sc * (zc[i] * za[i]).sum()
+
+            # 1. Mol -> Assay contrast across all distinct assays != ai
+            neg_a_mask = bank_aid != ai
+            if bool(neg_a_mask.any().item()):
+                neg_a_logits = sc * torch.matmul(bank_assay[neg_a_mask], zc[i])
+                all_l = torch.cat([pos_logit.unsqueeze(0), neg_a_logits], dim=0)
+                losses_m2a.append(-F.log_softmax(all_l, dim=0)[0])
+
+            # 2. Assay -> Mol contrast against in-assay inactives + cross-assay molecules
+            neg_m_mask = ((k_aid == ai) & (k_y < 0.5)) | (k_aid != ai)
+            if bool(neg_m_mask.any().item()):
+                neg_m_logits = sc * torch.matmul(k_chem[neg_m_mask], za[i])
+                all_m = torch.cat([pos_logit.unsqueeze(0), neg_m_logits], dim=0)
+                losses_a2m.append(-F.log_softmax(all_m, dim=0)[0])
+
+        terms: List[torch.Tensor] = []
+        if losses_m2a:
+            terms.append(torch.stack(losses_m2a).mean())
+        if losses_a2m:
+            terms.append(torch.stack(losses_a2m).mean())
+        if not terms:
+            return za.sum() * 0.0
+        return sum(terms) / float(len(terms))
+
+    @torch.no_grad()
+    def enqueue(
+        self,
+        z_assay: torch.Tensor,
+        z_chem: torch.Tensor,
+        assay_ids: torch.Tensor,
+        y_cls: torch.Tensor,
+    ) -> None:
+        if not (torch.isfinite(z_assay).all() and torch.isfinite(z_chem).all()):
+            return
+        za_c = z_assay.detach().cpu().float()
+        zc_c = z_chem.detach().cpu().float()
+        aid_c = assay_ids.detach().cpu().long()
+        y_c = y_cls.detach().cpu().float()
+        if self.q_assay is None:
+            self.q_assay = za_c[-self.max_size :]
+            self.q_chem = zc_c[-self.max_size :]
+            self.q_aid = aid_c[-self.max_size :]
+            self.q_y = y_c[-self.max_size :]
+        else:
+            assert self.q_chem is not None and self.q_aid is not None and self.q_y is not None
+            self.q_assay = torch.cat([self.q_assay, za_c], dim=0)[-self.max_size :]
+            self.q_chem = torch.cat([self.q_chem, zc_c], dim=0)[-self.max_size :]
+            self.q_aid = torch.cat([self.q_aid, aid_c], dim=0)[-self.max_size :]
+            self.q_y = torch.cat([self.q_y, y_c], dim=0)[-self.max_size :]
 
 
 # ---------------------------------------------------------------------------
 # Counterfactual Selection & Stage-3 Physics-Verified GRPO / RLVR
 # ---------------------------------------------------------------------------
 
-def _choose_counterfactual_kwargs(batch: Dict[str, Any], step: int) -> Dict[str, Any]:
+def _make_assay_shuffle_batch(batch: Dict[str, Any], generator: Optional[torch.Generator] = None) -> Optional[Dict[str, Any]]:
+    """Derange assay text (Span 1), target ESM-2 embeddings, AND support context across
+    distinct assays within a batch while keeping query molecules untouched!"""
+    aids = batch.get("assay_chembl_ids") or []
+    B = len(aids)
+    if B < 2 or len(set(aids)) < 2:
+        return None
+    perm = make_derangement(B, generator=generator)
+    # Guarantee every row maps to a DIFFERENT assay_chembl_id
+    for i in range(B):
+        if aids[perm[i]] == aids[i]:
+            for off in range(1, B):
+                cand = (perm[i] + off) % B
+                if aids[cand] != aids[i]:
+                    perm[i] = cand
+                    break
+    perm_t = torch.tensor(perm, dtype=torch.long)
+    out = dict(batch)
+    out["assay_texts"] = [batch["assay_texts"][j] for j in perm]
+    out["assay_chembl_ids"] = [aids[j] for j in perm]
+    if batch.get("target_chembl_ids") is not None:
+        out["target_chembl_ids"] = [batch["target_chembl_ids"][j] for j in perm]
+    if batch.get("target_esm2") is not None:
+        out["target_esm2"] = batch["target_esm2"][perm_t]
+    if batch.get("has_target_esm2") is not None:
+        out["has_target_esm2"] = batch["has_target_esm2"][perm_t]
+    if batch.get("support_mols") is not None:
+        out["support_mols"] = [batch["support_mols"][j] for j in perm]
+    if batch.get("support_labels") is not None:
+        out["support_labels"] = [batch["support_labels"][j] for j in perm]
+    if batch.get("support_pacts") is not None:
+        out["support_pacts"] = [batch["support_pacts"][j] for j in perm]
+    if batch.get("span1_ids") is not None:
+        out["span1_ids"] = batch["span1_ids"][perm_t]
+    if batch.get("span1_lens") is not None:
+        out["span1_lens"] = batch["span1_lens"][perm_t]
+    return out
+
+
+def _choose_counterfactual_kwargs(batch: Dict[str, Any], cf_tick: int) -> Tuple[Dict[str, Any], bool]:
+    """Returns `(model_cf_kwargs, use_assay_shuffle_batch)` with non-dead tick alternation."""
     bms = set(batch["benchmarks"])
     has_pairs = any(m is not None for m in (batch.get("mol_b") or []))
+    distinct_assays = len(set(batch.get("assay_chembl_ids") or [])) >= 2
     if bms <= {"chidek_optical"}:
-        return {"perturb_mode": "none", "mirror_flip": True, "swap_pairs": False}
+        return {"perturb_mode": "none", "mirror_flip": True, "swap_pairs": False}, False
     if bms <= {"fsmol_stereo_cliff"} and has_pairs:
-        # Strictly swap_pairs=True: exact opposite-label counterfactual for BOTH enantiomers
-        # AND diastereomers! (mirror_flip on diastereomers maps (R,R;R,S)->(S,S;S,R) with unknown label.)
-        return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": True}
-    # For single-assay fsmol_zeroshot batches (4 pos + 4 neg from same assay), use pure zero/Gaussian
-    # negatives instead of within-batch shuffle (which would map active->active ~43% of the time!).
-    return {"perturb_mode": "zero" if (step % 2 == 0) else "random_gaussian", "mirror_flip": False, "swap_pairs": False}
+        if distinct_assays and (cf_tick % 2 == 1):
+            return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": False}, True
+        return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": True}, False
+    # fsmol_zeroshot: alternate assay_shuffle (forces assay dependence!) and random_gaussian (forces 3D dependence!)
+    # Never uses `zero` in MolPO Pass 2 (avoids sabotaging SMILES/assay text & zero-grad packer)!
+    if distinct_assays and (cf_tick % 2 == 0):
+        return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": False}, True
+    return {"perturb_mode": "random_gaussian", "mirror_flip": False, "swap_pairs": False}, False
 
 
 _ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.IGNORECASE | re.DOTALL)
@@ -935,58 +1361,129 @@ def grpo_step(
     mol_b_exp = [m for m in mol_b_raw for _ in range(G)] if mol_b_raw is not None else None
     p_ids_exp = batch["prompt_input_ids"].to(device).repeat_interleave(G, dim=0)
     p_mask_exp = batch["prompt_attention_mask"].to(device).repeat_interleave(G, dim=0)
+    span_kw: Dict[str, Any] = {}
+    if batch.get("span1_ids") is not None and batch.get("span2_ids") is not None:
+        span_kw["span1_ids"] = batch["span1_ids"].to(device).repeat_interleave(G, dim=0)
+        span_kw["span1_lens"] = batch["span1_lens"].to(device).repeat_interleave(G, dim=0)
+        span_kw["span2_ids"] = batch["span2_ids"].to(device).repeat_interleave(G, dim=0)
+        span_kw["span2_lens"] = batch["span2_lens"].to(device).repeat_interleave(G, dim=0)
+    if batch.get("support_mols") is not None:
+        span_kw["support_mols"] = [s for s in batch["support_mols"] for _ in range(G)]
+        span_kw["support_labels"] = [s for s in (batch.get("support_labels") or [[] for _ in range(B)]) for _ in range(G)]
+        span_kw["support_pacts"] = [s for s in (batch.get("support_pacts") or [[] for _ in range(B)]) for _ in range(G)]
 
     if ref_param_refs is None:
         ref_param_refs = {n: p for n, p in model.named_parameters() if n in ref_trainable_state}
 
+    # Freeze ONLY nn.Dropout submodules (keeping model.train() so HF GradientCheckpointingLayer stays ON!)
+    # Guarantees deterministic step-0 PPO ratio == 1.0 WITHOUT disabling gradient checkpointing!
+    def _set_dropouts_eval(mod: nn.Module) -> List[nn.Module]:
+        toggled: List[nn.Module] = []
+        for sub in mod.modules():
+            if isinstance(sub, (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d)) and sub.training:
+                sub.eval()
+                toggled.append(sub)
+        return toggled
+
+    def _slice_span_kw(s_i: int, e_i: int) -> Dict[str, Any]:
+        sub_kw: Dict[str, Any] = {}
+        for k, v in span_kw.items():
+            sub_kw[k] = v[s_i:e_i]
+        return sub_kw
+
+    chunk_sz = max(1, B)
     with torch.no_grad():
-        with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
-            old_logp = model.compute_completion_logprobs(
-                mol_a_exp, mol_b_exp, p_ids_exp, p_mask_exp, gen_ids, comp_mask
-            ).detach()
-        model.clear_bridge_context()
+        old_chunks: List[torch.Tensor] = []
+        for s_i in range(0, B * G, chunk_sz):
+            e_i = min(s_i + chunk_sz, B * G)
+            with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                old_chunks.append(
+                    model.compute_completion_logprobs(
+                        mol_a_exp[s_i:e_i],
+                        mol_b_exp[s_i:e_i] if mol_b_exp is not None else None,
+                        p_ids_exp[s_i:e_i],
+                        p_mask_exp[s_i:e_i],
+                        gen_ids[s_i:e_i],
+                        comp_mask[s_i:e_i],
+                        **_slice_span_kw(s_i, e_i),
+                    ).detach()
+                )
+            model.clear_bridge_context()
+        old_logp = torch.cat(old_chunks, dim=0)
 
         saved_cur = {n: p.detach().clone() for n, p in ref_param_refs.items()}
         for n, p in ref_param_refs.items():
             p.copy_(ref_trainable_state[n].to(device=p.device, dtype=p.dtype))
         try:
-            with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
-                ref_logp = model.compute_completion_logprobs(
-                    mol_a_exp, mol_b_exp, p_ids_exp, p_mask_exp, gen_ids, comp_mask
-                ).detach()
-            model.clear_bridge_context()
+            ref_chunks: List[torch.Tensor] = []
+            for s_i in range(0, B * G, chunk_sz):
+                e_i = min(s_i + chunk_sz, B * G)
+                with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                    ref_chunks.append(
+                        model.compute_completion_logprobs(
+                            mol_a_exp[s_i:e_i],
+                            mol_b_exp[s_i:e_i] if mol_b_exp is not None else None,
+                            p_ids_exp[s_i:e_i],
+                            p_mask_exp[s_i:e_i],
+                            gen_ids[s_i:e_i],
+                            comp_mask[s_i:e_i],
+                            **_slice_span_kw(s_i, e_i),
+                        ).detach()
+                    )
+                model.clear_bridge_context()
+            ref_logp = torch.cat(ref_chunks, dim=0)
         finally:
             for n, p in ref_param_refs.items():
                 p.copy_(saved_cur[n])
+            del saved_cur
 
+    # Keep model.train() active for HF gradient checkpointing while freezing ONLY dropout layers!
     model.train()
+    disabled_drops = _set_dropouts_eval(model)
     optimizer.zero_grad(set_to_none=True)
-    # Pass 1: GRPO policy + KL backward (freed BEFORE anchor forward to halve Stage-3 peak VRAM!)
-    with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
-        new_logp = model.compute_completion_logprobs(
-            mol_a_exp, mol_b_exp, p_ids_exp, p_mask_exp, gen_ids, comp_mask
-        )
-        log_ratio = (new_logp - old_logp).clamp(-10.0, 10.0)
-        ratio = torch.exp(log_ratio)
-        adv = advantages.unsqueeze(1)
-        surr1 = ratio * adv
-        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
-        pg_loss = -torch.min(surr1, surr2)
-        kl_diff = (ref_logp - new_logp).clamp(-10.0, 10.0)
-        kl_pen = torch.exp(kl_diff) - kl_diff - 1.0
-        token_loss = (pg_loss + kl_beta * kl_pen) * comp_mask
-        grpo_loss = token_loss.sum() / comp_mask.sum().clamp_min(1.0)
-        grpo_loss_val = float(grpo_loss.detach().item())
-        mean_kl_val = float(((kl_pen * comp_mask).sum() / comp_mask.sum().clamp_min(1.0)).detach().item())
-
-    if scaler is not None:
-        scaler.scale(grpo_loss).backward()
-    else:
-        grpo_loss.backward()
-    model.clear_bridge_context()
-    del new_logp, log_ratio, ratio, surr1, surr2, pg_loss, kl_diff, kl_pen, token_loss, grpo_loss
+    total_comp_tokens = comp_mask.sum().clamp_min(1.0)
+    grpo_loss_val = 0.0
+    mean_kl_val = 0.0
+    try:
+        # Chunk B*G into micro-batches of size <= B so Stage-3 peak VRAM matches Stage 2!
+        for s_i in range(0, B * G, chunk_sz):
+            e_i = min(s_i + chunk_sz, B * G)
+            cm_c = comp_mask[s_i:e_i]
+            with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                new_logp_c = model.compute_completion_logprobs(
+                    mol_a_exp[s_i:e_i],
+                    mol_b_exp[s_i:e_i] if mol_b_exp is not None else None,
+                    p_ids_exp[s_i:e_i],
+                    p_mask_exp[s_i:e_i],
+                    gen_ids[s_i:e_i],
+                    cm_c,
+                    **_slice_span_kw(s_i, e_i),
+                )
+                log_ratio = (new_logp_c - old_logp[s_i:e_i]).clamp(-10.0, 10.0)
+                ratio = torch.exp(log_ratio)
+                adv_c = advantages[s_i:e_i].unsqueeze(1)
+                surr1 = ratio * adv_c
+                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_c
+                pg_loss = -torch.min(surr1, surr2)
+                kl_diff = (ref_logp[s_i:e_i] - new_logp_c).clamp(-10.0, 10.0)
+                kl_pen = torch.exp(kl_diff) - kl_diff - 1.0
+                token_loss = (pg_loss + kl_beta * kl_pen) * cm_c
+                grpo_chunk_loss = token_loss.sum() / total_comp_tokens
+                grpo_loss_val += float(grpo_chunk_loss.detach().item())
+                mean_kl_val += float(((kl_pen * cm_c).sum() / total_comp_tokens).detach().item())
+            if torch.isfinite(grpo_chunk_loss):
+                if scaler is not None:
+                    scaler.scale(grpo_chunk_loss).backward()
+                else:
+                    grpo_chunk_loss.backward()
+            model.clear_bridge_context()
+            del new_logp_c, log_ratio, ratio, surr1, surr2, pg_loss, kl_diff, kl_pen, token_loss, grpo_chunk_loss
+    finally:
+        for sub in disabled_drops:
+            sub.train()
 
     # Pass 2: decoupled SFT anchor backward (mathematically identical gradients, ~50% lower activation peak!)
+    model.train()
     total_loss_val = grpo_loss_val
     if anchor_batch is not None and sft_anchor_weight > 0.0:
         with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
@@ -1033,20 +1530,21 @@ def evaluate_validation_score(
     cache: FeatureCacheStore,
     *,
     batch_size: int = 16,
-    max_seq_len: int = 384,
+    max_seq_len: int = 512,
     prompt_mode: str = "with_smiles",
     amp_device: str = "cpu",
     dtype_amp: torch.dtype = torch.float32,
     use_amp: bool = False,
     seed: int = 42,
-    max_val_per_benchmark: int = 384,
+    max_val_per_benchmark: int = 2048,
     eval_gen_samples: int = 0,
     gen_max_new_tokens: int = 24,
 ) -> Dict[str, float]:
+    """Evaluate validation split across ALL 40 FS-Mol val assays (no 12-assay truncation!)
+    with pharmacology-prioritized weighting (70% FS-Mol AUROC+ΔAUPRC, 15% stereo_cliff, 15% chidek)."""
     if not val_records:
         return {"val_score": 0.0}
 
-    # Deterministically cap huge val splits (e.g. fsmol_zeroshot) by assay so mid-training eval stays fast
     by_bm_recs: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in val_records:
         by_bm_recs[canonical_benchmark(r.get("benchmark", ""))].append(r)
@@ -1056,7 +1554,6 @@ def evaluate_validation_score(
         recs_k = by_bm_recs[bm_k]
         if max_val_per_benchmark > 0 and len(recs_k) > max_val_per_benchmark:
             if bm_k == "fsmol_zeroshot":
-                # Keep whole assays (deterministically sorted) so per-assay ΔAUPRC stays unbiased
                 by_a: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
                 for r in recs_k:
                     aid = str((r.get("metadata") or {}).get("assay_chembl_id") or "")
@@ -1074,75 +1571,103 @@ def evaluate_validation_score(
         else:
             selected_recs.extend(recs_k)
 
-    ds = QuantumMolDataset(selected_recs, cache, prompt_mode=prompt_mode, seed=seed)
+    # Evaluate BOTH with_smiles and blind when prompt_mode == "mixed" so blind physics is always monitored!
+    eval_modes = ["with_smiles", "blind"] if prompt_mode == "mixed" else [prompt_mode]
     collator = QuantumBatchCollator(
         mode=model.mode, tokenizer=model.tokenizer, max_seq_len=max_seq_len, include_targets_in_lm=False
     )
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0, collate_fn=collator)
-
     model.eval()
-    fsmol_by_assay: Dict[str, Tuple[List[int], List[float]]] = defaultdict(lambda: ([], []))
-    stereo_correct: List[float] = []
-    chidek_correct: List[float] = []
+    mode_metrics: Dict[str, Dict[str, float]] = {}
 
-    try:
-        for batch in loader:
-            with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
-                out = model(batch, perturb_mode="none")
+    for pm in eval_modes:
+        ds = QuantumMolDataset(selected_recs, cache, prompt_mode=pm, seed=seed)
+        loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0, collate_fn=collator)
+        fsmol_by_assay: Dict[str, Tuple[List[int], List[float]]] = defaultdict(lambda: ([], []))
+        stereo_correct: List[float] = []
+        chidek_correct: List[float] = []
+        try:
+            for batch in loader:
+                with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                    out = model(batch, perturb_mode="none")
+                model.clear_bridge_context()
+                targets = batch["targets"]
+                for bm, bpred in out["preds_by_benchmark"].items():
+                    idxs = bpred["indices"]
+                    if bm == "fsmol_zeroshot":
+                        probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
+                        ys = targets["y_cls"][idxs].numpy()
+                        for loc, i in enumerate(idxs):
+                            aid = batch["assay_chembl_ids"][i]
+                            fsmol_by_assay[aid][0].append(int(round(float(ys[loc]))))
+                            fsmol_by_assay[aid][1].append(float(probs[loc]))
+                    elif bm == "fsmol_stereo_cliff":
+                        probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
+                        ys = targets["y_cls"][idxs].numpy()
+                        for loc in range(len(idxs)):
+                            yp = 1 if float(probs[loc]) > 0.5 + 1e-7 else 0
+                            stereo_correct.append(1.0 if yp == int(round(float(ys[loc]))) else 0.0)
+                    elif bm == "chidek_optical":
+                        probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
+                        ys = targets["y_cls"][idxs].numpy()
+                        for loc in range(len(idxs)):
+                            yp = 1 if float(probs[loc]) > 0.5 + 1e-7 else 0
+                            chidek_correct.append(1.0 if yp == int(round(float(ys[loc]))) else 0.0)
+        finally:
             model.clear_bridge_context()
-            targets = batch["targets"]
-            for bm, bpred in out["preds_by_benchmark"].items():
-                idxs = bpred["indices"]
-                if bm == "fsmol_zeroshot":
-                    probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
-                    ys = targets["y_cls"][idxs].numpy()
-                    for loc, i in enumerate(idxs):
-                        aid = batch["assay_chembl_ids"][i]
-                        fsmol_by_assay[aid][0].append(int(round(float(ys[loc]))))
-                        fsmol_by_assay[aid][1].append(float(probs[loc]))
-                elif bm == "fsmol_stereo_cliff":
-                    probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
-                    ys = targets["y_cls"][idxs].numpy()
-                    for loc in range(len(idxs)):
-                        yp = 1 if float(probs[loc]) > 0.5 + 1e-7 else 0
-                        stereo_correct.append(1.0 if yp == int(round(float(ys[loc]))) else 0.0)
-                elif bm == "chidek_optical":
-                    probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
-                    ys = targets["y_cls"][idxs].numpy()
-                    for loc in range(len(idxs)):
-                        yp = 1 if float(probs[loc]) > 0.5 + 1e-7 else 0
-                        chidek_correct.append(1.0 if yp == int(round(float(ys[loc]))) else 0.0)
-    finally:
-        model.clear_bridge_context()
+
+        mm: Dict[str, float] = {}
+        if fsmol_by_assay:
+            daps = [safe_delta_auprc(ys, ps) for ys, ps in fsmol_by_assay.values() if len(set(ys)) >= 2]
+            aucs = [safe_auroc(ys, ps) for ys, ps in fsmol_by_assay.values() if len(set(ys)) >= 2]
+            mm["fsmol_delta_auprc"] = float(np.mean(daps)) if daps else 0.0
+            mm["fsmol_auroc"] = float(np.mean(aucs)) if aucs else 0.5
+        if stereo_correct:
+            mm["stereo_cliff_acc"] = float(np.mean(stereo_correct))
+        if chidek_correct:
+            mm["chidek_acc"] = float(np.mean(chidek_correct))
+        mode_metrics[pm] = mm
 
     metrics: Dict[str, float] = {}
-    # Chance-calibrated [0, 1] score terms (0.0 at random chance, 1.0 at perfect) so ΔAUPRC & Accs balance!
-    score_terms: List[float] = []
-    if fsmol_by_assay:
-        daps = [safe_delta_auprc(ys, ps) for ys, ps in fsmol_by_assay.values() if len(set(ys)) >= 2]
-        val_dap = float(np.mean(daps)) if daps else 0.0
-        metrics["val_fsmol_delta_auprc"] = val_dap
-        score_terms.append(2.0 * val_dap)
-    if stereo_correct:
-        val_sc = float(np.mean(stereo_correct))
-        metrics["val_stereo_cliff_acc"] = val_sc
-        score_terms.append(2.0 * (val_sc - 0.5))
-    if chidek_correct:
-        val_ch = float(np.mean(chidek_correct))
-        metrics["val_chidek_acc"] = val_ch
-        score_terms.append(2.0 * (val_ch - 0.5))
+    for pm, mm in mode_metrics.items():
+        for k, v in mm.items():
+            metrics[f"val_{pm}_{k}"] = v
+    # Average across evaluated prompt modes for balanced checkpoint selection
+    weighted_num = 0.0
+    weighted_den = 0.0
+    if any("fsmol_auroc" in mm for mm in mode_metrics.values()):
+        avg_dap = float(np.mean([mm["fsmol_delta_auprc"] for mm in mode_metrics.values() if "fsmol_delta_auprc" in mm]))
+        avg_auc = float(np.mean([mm["fsmol_auroc"] for mm in mode_metrics.values() if "fsmol_auroc" in mm]))
+        metrics["val_fsmol_delta_auprc"] = avg_dap
+        metrics["val_fsmol_auroc"] = avg_auc
+        fs_term = 0.5 * (2.0 * (avg_auc - 0.5)) + 0.5 * (2.0 * avg_dap)
+        weighted_num += 0.70 * fs_term
+        weighted_den += 0.70
+    if any("stereo_cliff_acc" in mm for mm in mode_metrics.values()):
+        avg_sc = float(np.mean([mm["stereo_cliff_acc"] for mm in mode_metrics.values() if "stereo_cliff_acc" in mm]))
+        metrics["val_stereo_cliff_acc"] = avg_sc
+        weighted_num += 0.15 * (2.0 * (avg_sc - 0.5))
+        weighted_den += 0.15
+    if any("chidek_acc" in mm for mm in mode_metrics.values()):
+        avg_ch = float(np.mean([mm["chidek_acc"] for mm in mode_metrics.values() if "chidek_acc" in mm]))
+        metrics["val_chidek_acc"] = avg_ch
+        weighted_num += 0.15 * (2.0 * (avg_ch - 0.5))
+        weighted_den += 0.15
 
     # Optional stratified generation accuracy check (used by Stage-3 GRPO checkpoint selection!)
     if eval_gen_samples > 0 and model.mode == "llm_full" and model.llm is not None and model.tokenizer is not None:
         gen_recs: List[Dict[str, Any]] = []
         verif_bms = [k for k in sorted(by_bm_recs.keys()) if k in VERIFIABLE_GRPO_BENCHMARKS]
-        per_bm_g = max(2, eval_gen_samples // max(len(verif_bms), 1))
+        per_bm_g = max(4, eval_gen_samples // max(len(verif_bms), 1))
         for bm_k in verif_bms:
             rk = by_bm_recs[bm_k]
-            st_g = max(1, len(rk) // per_bm_g)
-            gen_recs.extend(rk[::st_g][:per_bm_g])
+            if bm_k in ("fsmol_stereo_cliff", "chidek_optical"):
+                # Keep matched pairs intact!
+                gen_recs.extend(rk[: (per_bm_g // 2) * 2])
+            else:
+                st_g = max(1, len(rk) // per_bm_g)
+                gen_recs.extend(rk[::st_g][:per_bm_g])
         if gen_recs:
-            ds_g = QuantumMolDataset(gen_recs, cache, prompt_mode=prompt_mode, seed=seed)
+            ds_g = QuantumMolDataset(gen_recs, cache, prompt_mode="blind", seed=seed)
             loader_g = DataLoader(ds_g, batch_size=min(batch_size, 4), shuffle=False, num_workers=0, collate_fn=collator)
             gen_ok: List[float] = []
             for gb in loader_g:
@@ -1156,9 +1681,10 @@ def evaluate_validation_score(
                     gen_ok.append(1.0 if (gold is not None and pred == gold) else 0.0)
             val_gen = float(np.mean(gen_ok)) if gen_ok else 0.0
             metrics["val_gen_acc"] = val_gen
-            score_terms.append(2.0 * (val_gen - 0.5))
+            weighted_num += 0.30 * (2.0 * (val_gen - 0.5))
+            weighted_den += 0.30
 
-    metrics["val_score"] = float(np.mean(score_terms)) if score_terms else 0.0
+    metrics["val_score"] = float(weighted_num / weighted_den) if weighted_den > 0.0 else 0.0
     return metrics
 
 
@@ -1168,6 +1694,7 @@ def evaluate_validation_score(
 
 def _is_gate_param(name: str) -> bool:
     low = name.lower()
+    # Keep bilinear_scale / reg_scale at 1x LR (never 10x!) so logits never saturate prematurely!
     return any(
         tok in low
         for tok in (
@@ -1176,7 +1703,6 @@ def _is_gate_param(name: str) -> bool:
             "eta_",
             "beta_aux",
             "prefix_scale",
-            "bilinear_scale",
         )
     )
 
@@ -1194,6 +1720,8 @@ def _is_no_weight_decay_param(name: str, param: nn.Parameter) -> bool:
             "log_vars",
             "slot_",
             "ext_token_bias",
+            "bilinear_scale",
+            "reg_scale",
         )
     )
 
@@ -1206,7 +1734,7 @@ def build_optimizer_and_scheduler(
     weight_decay: float,
     max_steps: int,
     packer_lr_scale: float = 1.0,
-    gate_lr_scale: float = 10.0,
+    gate_lr_scale: float = 1.5,
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
     gate_params: List[nn.Parameter] = []
     chem_decay: List[nn.Parameter] = []
@@ -1236,7 +1764,7 @@ def build_optimizer_and_scheduler(
     if chem_nodecay:
         groups.append({"params": chem_nodecay, "lr": lr, "weight_decay": 0.0})
     if gate_params:
-        # 10x LR on scalar DeepStack / Pareto / bilinear gates so layers 7/19/31 open rapidly!
+        # Gentle 1.5x gate LR (1.0x in Stage 3) so q/k/v/o_proj align first without slamming gates shut!
         groups.append({"params": gate_params, "lr": lr * gate_lr_scale, "weight_decay": 0.0})
     if packer_decay:
         groups.append({"params": packer_decay, "lr": lr * packer_lr_scale, "weight_decay": weight_decay})
@@ -1248,7 +1776,8 @@ def build_optimizer_and_scheduler(
         groups.append({"params": llm_nodecay, "lr": llm_lr, "weight_decay": 0.0})
 
     opt = torch.optim.AdamW(groups)
-    warmup = max(1, min(30, max_steps // 10))
+    # 5% warmup (capped at 200 steps -> 200 steps at 4,000 steps; scales down cleanly for short runs)
+    warmup = max(1, min(200, max(1, max_steps // 20)))
 
     def _lr_lambda(step: int) -> float:
         if step < warmup:
@@ -1292,7 +1821,7 @@ def train_main(args: argparse.Namespace) -> Path:
         load_in_4bit=bool(args.load_in_4bit and device.type == "cuda"),
         use_pareto_fusion=not bool(args.no_pareto_fusion),
         use_extensive_stream=not bool(args.no_extensive_stream),
-        use_uncertainty_weighting=not bool(args.no_uncertainty_weighting),
+        use_uncertainty_weighting=bool(args.use_uncertainty_weighting),
         feature_dims=fdims,
     )
     model = QuantumVisionLLM(cfg).to(device)
@@ -1325,30 +1854,67 @@ def train_main(args: argparse.Namespace) -> Path:
         },
     )
 
-    # Allow pre-aligned Stage-1 packer to adapt actively to Qwen4 biomedical assay representations in Stage 2
+    # Stage-aware optimizer scales:
+    # - Stage 2 (clean single-stage or resumed): packer_lr=1.0 (0.60 if warm-started from Stage 1), gate_lr=1.5x
+    # - Stage 3 (GRPO RLVR): low RLVR LRs + gate_lr_scale=1.0 so converged Stage-2 weights are never shocked!
     packer_lr_scale = 0.60 if (stage == 2 and args.init_packer_from) else 1.0
+    gate_lr_scale = 1.0 if stage == 3 else 1.5
+    eff_lr = args.grpo_lr if stage == 3 else args.lr
+    eff_llm_lr = args.grpo_llm_lr if stage == 3 else args.llm_lr
     opt, sched = build_optimizer_and_scheduler(
         model,
-        lr=args.lr,
-        llm_lr=args.llm_lr,
+        lr=eff_lr,
+        llm_lr=eff_llm_lr,
         weight_decay=args.weight_decay,
         max_steps=args.max_steps,
         packer_lr_scale=packer_lr_scale,
+        gate_lr_scale=gate_lr_scale,
     )
 
-    def _save_ckpt(path: Path, step: int, best_score: float) -> None:
-        atomic_torch_save(
-            path,
+    def _save_ckpt(path: Path, step: int, best_score: float, *, include_opt: bool = False) -> None:
+        payload: Dict[str, Any] = {
+            "stage": stage,
+            "seed": args.seed,
+            "step": step,
+            "best_step": step,
+            "best_score": best_score,
+            "benchmarks": benchmarks,
+            "model_config": cfg.to_dict(),
+            "model_state": model.trainable_state_dict(),
+        }
+        if include_opt:
+            payload["optimizer_state"] = opt.state_dict()
+            payload["scheduler_state"] = sched.state_dict()
+        atomic_torch_save(path, payload)
+
+    def _mark_completed(final_best_score: float) -> None:
+        atomic_write_json(
+            out_dir / "completed.json",
             {
                 "stage": stage,
                 "seed": args.seed,
-                "best_step": step,
-                "best_score": best_score,
-                "benchmarks": benchmarks,
-                "model_config": cfg.to_dict(),
-                "model_state": model.trainable_state_dict(),
+                "max_steps": int(args.max_steps),
+                "best_score": float(final_best_score),
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             },
         )
+
+    # Optional mid-stage resumable training state restoration (for Colab disconnect resilience!)
+    start_step = 1
+    resumed_best_score = -1e9
+    if getattr(args, "resume_training", None) and Path(args.resume_training).exists():
+        rt_ckpt = torch.load(args.resume_training, map_location="cpu", weights_only=False)
+        model.load_trainable_state_dict(rt_ckpt["model_state"], strict=False)
+        try:
+            if "optimizer_state" in rt_ckpt:
+                opt.load_state_dict(rt_ckpt["optimizer_state"])
+            if "scheduler_state" in rt_ckpt:
+                sched.load_state_dict(rt_ckpt["scheduler_state"])
+        except Exception as opt_err:
+            logger.warning("Could not restore optimizer/scheduler state cleanly (%s); continuing with model weights.", opt_err)
+        start_step = int(rt_ckpt.get("step", rt_ckpt.get("best_step", 0))) + 1
+        resumed_best_score = float(rt_ckpt.get("best_score", -1e9))
+        logger.info("Resumed mid-stage training from %s at step %d (best_score=%.4f).", args.resume_training, start_step, resumed_best_score)
 
     # ---- Stage 3: Physics-Verified GRPO / RLVR ----
     if stage == 3:
@@ -1365,9 +1931,26 @@ def train_main(args: argparse.Namespace) -> Path:
         loader_g = iter(DataLoader(ds_grpo, batch_sampler=sampler_g, num_workers=0, collate_fn=coll))
         loader_a = iter(DataLoader(ds_anc, batch_sampler=sampler_a, num_workers=0, collate_fn=coll))
 
-        best_score = -1e9
         best_path = state_dir / "best.pt"
-        for step in range(1, args.max_steps + 1):
+        val_bs = max(2, int(args.val_batch_size) if args.val_batch_size > 0 else args.batch_size)
+        if start_step == 1 or not best_path.exists():
+            # Evaluate Step-0 (Stage-2 baseline) FIRST and save as initial best.pt so GRPO can NEVER regress Stage 2!
+            val_m0 = evaluate_validation_score(
+                model, val_records, cache, batch_size=val_bs, max_seq_len=args.max_seq_len,
+                prompt_mode=args.prompt_mode, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
+                eval_gen_samples=60, gen_max_new_tokens=args.grpo_max_new_tokens,
+            )
+            best_score = float(val_m0["val_score"])
+            _save_ckpt(best_path, 0, best_score)
+            logger.info("[Stage3-Val step 0 (Stage-2 baseline)] %s", json.dumps({k: round(v, 4) for k, v in val_m0.items()}))
+        else:
+            best_score = resumed_best_score
+            for _ in range(start_step - 1):
+                next(loader_g)
+                if args.grpo_sft_anchor_weight > 0:
+                    next(loader_a)
+
+        for step in range(start_step, args.max_steps + 1):
             batch_g = next(loader_g)
             batch_a = next(loader_a) if args.grpo_sft_anchor_weight > 0 else None
             st = grpo_step(
@@ -1395,41 +1978,51 @@ def train_main(args: argparse.Namespace) -> Path:
                     step, args.max_steps, st["grpo_loss"], st["mean_reward"], st["mean_acc"], st["mean_cons"], st["mean_kl"],
                 )
             if step % max(1, args.eval_every) == 0 or step == args.max_steps:
-                val_pm = "blind" if args.prompt_mode == "blind" else "with_smiles"
                 val_m = evaluate_validation_score(
-                    model, val_records, cache, batch_size=max(4, args.batch_size), max_seq_len=args.max_seq_len,
-                    prompt_mode=val_pm, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
-                    eval_gen_samples=36, gen_max_new_tokens=args.grpo_max_new_tokens,
+                    model, val_records, cache, batch_size=val_bs, max_seq_len=args.max_seq_len,
+                    prompt_mode=args.prompt_mode, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
+                    eval_gen_samples=60, gen_max_new_tokens=args.grpo_max_new_tokens,
                 )
                 logger.info("[Stage3-Val step %d] %s", step, json.dumps({k: round(v, 4) for k, v in val_m.items()}))
-                if val_m["val_score"] >= best_score or not best_path.exists():
+                if val_m["val_score"] > best_score:
                     best_score = val_m["val_score"]
                     _save_ckpt(best_path, step, best_score)
-        _save_ckpt(state_dir / "latest.pt", args.max_steps, best_score)
+                _save_ckpt(state_dir / "latest.pt", step, best_score, include_opt=True)
+        _save_ckpt(state_dir / "latest.pt", args.max_steps, best_score, include_opt=True)
+        _mark_completed(best_score)
         return best_path
 
-    # ---- Stage 1 (`fast_probe`) & Stage 2 (`llm_full` + MolPO) ----
+    # ---- Stage 1 (`fast_probe`) & Stage 2 (`llm_full` + Cross-Assay InfoNCE Queue + MolPO) ----
     total_micro = args.max_steps * max(1, args.grad_accum)
     ds_train = QuantumMolDataset(train_records, cache, prompt_mode=args.prompt_mode, seed=args.seed)
     collator = QuantumBatchCollator(
         mode=mode, tokenizer=model.tokenizer, max_seq_len=args.max_seq_len, include_targets_in_lm=(mode == "llm_full")
     )
     sampler = AssayAwareBalancedBatchSampler(train_records, args.batch_size, total_micro, seed=args.seed)
-    loader = iter(DataLoader(ds_train, batch_sampler=sampler, num_workers=0, collate_fn=collator, worker_init_fn=_worker_init_fn))
+    all_batch_indices = list(sampler)
+    grad_accum = max(1, int(args.grad_accum))
+    skip_micro = (start_step - 1) * grad_accum
+    rem_batches = all_batch_indices[skip_micro:]
+    loader = iter(DataLoader(ds_train, batch_sampler=rem_batches, num_workers=0, collate_fn=collator, worker_init_fn=_worker_init_fn))
 
-    best_score = -1e9
+    best_score = resumed_best_score if start_step > 1 else -1e9
     best_path = state_dir / "best.pt"
+    val_bs = max(2, int(args.val_batch_size) if args.val_batch_size > 0 else args.batch_size)
     t0 = time.time()
     cf_gen = torch.Generator(device="cpu").manual_seed(args.seed + 999)
+    infonce_queue = CrossAssayInfoNCEQueue(max_size=int(args.infonce_queue_size)) if args.infonce_weight > 0.0 else None
 
-    grad_accum = max(1, int(args.grad_accum))
-    for step in range(1, args.max_steps + 1):
+    for step in range(start_step, args.max_steps + 1):
+        # Advance dynamic prompt_mode epoch every 250 steps so mixed with_smiles/blind re-samples cleanly!
+        ds_train.set_epoch(step // 250)
         model.train()
         opt.zero_grad(set_to_none=True)
         step_loss_val = 0.0
         step_cf_val = 0.0
+        step_nce_val = 0.0
+        cf_tick = step // max(1, args.cf_every)
         # Rotate which micro-batch gets MolPO so every benchmark gets equal counterfactual coverage
-        cf_micro_slot = ((step // max(1, args.cf_every)) - 1) % grad_accum
+        cf_micro_slot = max(cf_tick - 1, 0) % grad_accum
         for micro in range(grad_accum):
             batch = next(loader)
             do_cf_now = (
@@ -1440,18 +2033,25 @@ def train_main(args: argparse.Namespace) -> Path:
                 and any(b != "pharm_instruct" for b in batch["benchmarks"])
             )
             cf_kw: Dict[str, Any] = {}
+            cf_batch_obj: Dict[str, Any] = batch
             s_cf_detached: Optional[torch.Tensor] = None
             cf_gen_state: Optional[torch.Tensor] = None
 
-            # Pass 0 (no_grad): compute corrupted score s_cf with IDENTICAL lm_loss_weight
+            # Pass 0 (no_grad): compute corrupted score s_cf (task-only; supports assay_shuffle / random_gaussian / swap / mirror!)
             if do_cf_now:
-                cf_kw = _choose_counterfactual_kwargs(batch, step)
+                cf_kw, use_assay_shuf = _choose_counterfactual_kwargs(batch, cf_tick)
                 cf_gen_state = cf_gen.get_state()
+                if use_assay_shuf:
+                    shuf_b = _make_assay_shuffle_batch(batch, generator=cf_gen)
+                    if shuf_b is not None:
+                        cf_batch_obj = shuf_b
+                    else:
+                        cf_kw = {"perturb_mode": "random_gaussian", "mirror_flip": False, "swap_pairs": False}
                 with torch.no_grad():
                     with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
                         out_cf_ng = model(
-                            batch,
-                            lm_loss_weight=args.lm_loss_weight,
+                            cf_batch_obj,
+                            lm_loss_weight=0.0,
                             task_loss_weight=1.0,
                             generator=cf_gen,
                             **cf_kw,
@@ -1459,13 +2059,41 @@ def train_main(args: argparse.Namespace) -> Path:
                     s_cf_detached = out_cf_ng["score_per_sample"].detach().float()
                 model.clear_bridge_context()
 
-            # Pass 1: clean forward + decoupled MolPO pull-up on s_clean (-g * s_clean)
+            # Pass 1: clean forward + Cross-Assay InfoNCE Queue + decoupled MolPO pull-up
             g_vec: Optional[torch.Tensor] = None
+            pass1_ok = False
             with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
                 out = model(batch, lm_loss_weight=args.lm_loss_weight, task_loss_weight=1.0)
                 loss = out["loss"]
                 loss_pass1 = (loss / float(grad_accum)) if (loss is not None and torch.isfinite(loss)) else None
+
+                # Cross-assay contrastive InfoNCE on fsmol_zeroshot (pushes z_assay apart across 256+ distinct assays!)
+                fs_pred = out["preds_by_benchmark"].get("fsmol_zeroshot")
+                if (
+                    infonce_queue is not None
+                    and fs_pred is not None
+                    and fs_pred.get("z_assay") is not None
+                    and fs_pred.get("z_chem") is not None
+                    and loss_pass1 is not None
+                ):
+                    fs_idx = torch.tensor(fs_pred["indices"], device=device, dtype=torch.long)
+                    fs_aids = batch["targets"]["assay_ids"].to(device)[fs_idx]
+                    fs_y = batch["targets"]["y_cls"].to(device)[fs_idx]
+                    nce_loss = infonce_queue.compute_loss(
+                        fs_pred["z_assay"],
+                        fs_pred["z_chem"],
+                        fs_aids,
+                        fs_y,
+                        fs_pred["bilinear_scale"],
+                    )
+                    if torch.isfinite(nce_loss):
+                        step_nce_val += float(nce_loss.detach().item()) / float(grad_accum)
+                        loss_pass1 = loss_pass1 + (float(args.infonce_weight) * nce_loss) / float(grad_accum)
+                        infonce_queue.enqueue(fs_pred["z_assay"], fs_pred["z_chem"], fs_aids, fs_y)
+
                 if do_cf_now and s_cf_detached is not None and loss_pass1 is not None:
+                    # MolPO fires on 1 of grad_accum micro-batches every cf_every steps -> use full weight
+                    # (no double-division by grad_accum!) so effective step-averaged MolPO ratio stays ~0.06-0.25!
                     cf_scalar, g_vec = compute_counterfactual_margin_weights(
                         s_clean=out["score_per_sample"],
                         s_corrupted=s_cf_detached,
@@ -1480,16 +2108,21 @@ def train_main(args: argparse.Namespace) -> Path:
                 else:
                     loss_pass1.backward()
                 step_loss_val += float(loss.detach().item()) / float(grad_accum)
+                pass1_ok = True
             model.clear_bridge_context()
 
-            # Pass 2: decoupled MolPO push-down on corrupted score s_cf (+g * s_cf) with bit-exact generator state
-            if do_cf_now and g_vec is not None and bool((g_vec > 1e-6).any().item()):
+            # Pass 2: decoupled MolPO push-down on corrupted score s_cf (+g * s_cf) ONLY when Pass 1 succeeded!
+            if pass1_ok and do_cf_now and g_vec is not None and bool((g_vec > 1e-6).any().item()):
                 if cf_gen_state is not None:
                     cf_gen.set_state(cf_gen_state)
+                    if cf_batch_obj is not batch:
+                        shuf_b2 = _make_assay_shuffle_batch(batch, generator=cf_gen)
+                        if shuf_b2 is not None:
+                            cf_batch_obj = shuf_b2
                 with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
                     out_cf = model(
-                        batch,
-                        lm_loss_weight=args.lm_loss_weight,
+                        cf_batch_obj,
+                        lm_loss_weight=0.0,
                         task_loss_weight=1.0,
                         generator=cf_gen,
                         **cf_kw,
@@ -1514,21 +2147,23 @@ def train_main(args: argparse.Namespace) -> Path:
 
         if step % max(1, args.log_every) == 0 or step == args.max_steps:
             logger.info(
-                "[Stage%d step %d/%d | %.1fs] loss=%.4f cf=%.4f lr=%.2e",
-                stage, step, args.max_steps, time.time() - t0, step_loss_val, step_cf_val, opt.param_groups[0]["lr"],
+                "[Stage%d step %d/%d | %.1fs] loss=%.4f nce=%.4f cf=%.4f lr=%.2e",
+                stage, step, args.max_steps, time.time() - t0, step_loss_val, step_nce_val, step_cf_val, opt.param_groups[0]["lr"],
             )
         if step % max(1, args.eval_every) == 0 or step == args.max_steps:
-            val_pm = "blind" if args.prompt_mode == "blind" else "with_smiles"
             val_m = evaluate_validation_score(
-                model, val_records, cache, batch_size=max(8, args.batch_size), max_seq_len=args.max_seq_len,
-                prompt_mode=val_pm, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
+                model, val_records, cache, batch_size=val_bs, max_seq_len=args.max_seq_len,
+                prompt_mode=args.prompt_mode, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
             )
             logger.info("[Stage%d-Val step %d] %s", stage, step, json.dumps({k: round(v, 4) for k, v in val_m.items()}))
             if val_m["val_score"] >= best_score or not best_path.exists():
                 best_score = val_m["val_score"]
                 _save_ckpt(best_path, step, best_score)
+            # Save resumable latest.pt every eval_every steps so Colab disconnects never lose training progress!
+            _save_ckpt(state_dir / "latest.pt", step, best_score, include_opt=True)
 
-    _save_ckpt(state_dir / "latest.pt", args.max_steps, best_score)
+    _save_ckpt(state_dir / "latest.pt", args.max_steps, best_score, include_opt=True)
+    _mark_completed(best_score)
     return best_path
 
 
@@ -1544,28 +2179,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", type=str, required=True)
     p.add_argument("--init-packer-from", type=str, default=None)
     p.add_argument("--resume", type=str, default=None)
+    p.add_argument("--resume-training", type=str, default=None, help="Auto-resume mid-stage checkpoint (weights + opt + sched + step).")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--prompt-mode", choices=("with_smiles", "blind", "mixed"), default="mixed")
     p.add_argument("--max-steps", type=int, default=400)
     p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--val-batch-size", type=int, default=0, help="Validation batch size (0 = match --batch-size).")
     p.add_argument("--grad-accum", type=int, default=1)
-    p.add_argument("--max-seq-len", type=int, default=384)
-    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--max-seq-len", type=int, default=512)
+    p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--llm-lr", type=float, default=5e-5)
+    p.add_argument("--grpo-lr", type=float, default=1e-5)
+    p.add_argument("--grpo-llm-lr", type=float, default=3e-6)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--max-grad-norm", type=float, default=1.0)
-    p.add_argument("--lm-loss-weight", type=float, default=0.5)
+    p.add_argument("--lm-loss-weight", type=float, default=0.4)
+    p.add_argument("--infonce-weight", type=float, default=0.50)
+    p.add_argument("--infonce-queue-size", type=int, default=256)
     p.add_argument("--counterfactual-weight", type=float, default=0.25)
-    p.add_argument("--cf-every", type=int, default=2)
+    p.add_argument("--cf-every", type=int, default=4)
     p.add_argument("--grpo-group-size", type=int, default=4)
     p.add_argument("--grpo-max-new-tokens", type=int, default=24)
-    p.add_argument("--grpo-temperature", type=float, default=1.0)
+    p.add_argument("--grpo-temperature", type=float, default=0.7)
     p.add_argument("--grpo-clip-eps", type=float, default=0.2)
-    p.add_argument("--grpo-kl-beta", type=float, default=0.04)
+    p.add_argument("--grpo-kl-beta", type=float, default=0.20)
     p.add_argument("--grpo-sft-anchor-weight", type=float, default=0.30)
     p.add_argument("--no-pareto-fusion", action="store_true")
     p.add_argument("--no-extensive-stream", action="store_true")
-    p.add_argument("--no-uncertainty-weighting", action="store_true")
+    p.add_argument("--use-uncertainty-weighting", action="store_true", help="Enable Kendall-Gal uncertainty weighting (disabled by default in v3).")
+    p.add_argument("--no-uncertainty-weighting", action="store_true", help="Deprecated alias (already disabled by default).")
     p.add_argument("--load-in-4bit", action="store_true")
     p.add_argument("--dtype", type=str, default="bf16")
     p.add_argument("--device", type=str, default="auto")

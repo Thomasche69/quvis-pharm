@@ -769,21 +769,27 @@ def test_p0_live_multistep_molpo_training_and_optimizer_groups() -> None:
         best_ckpt = train_main(t_args)
         assert best_ckpt.exists()
 
-        # Verify optimizer puts gates / norms / log_vars into weight_decay=0.0, gives 10x LR to gates, and scales packer LR
-        cfg = ModelConfig(mode="fast_probe", arm="quantum_vision", d_level=32, probe_dim=32, probe_layers=1, probe_heads=4, feature_dims=_tiny_fdims())
+        # Verify optimizer puts gates / norms / log_vars into weight_decay=0.0, scales gate & packer LRs,
+        # and keeps bilinear_scale OUT of the boosted gate LR group!
+        cfg_default = ModelConfig(mode="fast_probe", arm="quantum_vision", d_level=32, probe_dim=32, probe_layers=1, probe_heads=4, feature_dims=_tiny_fdims())
+        assert cfg_default.use_uncertainty_weighting is False, "v3 disables Kendall-Gal uncertainty weighting by default"
+        cfg = ModelConfig(mode="fast_probe", arm="quantum_vision", d_level=32, probe_dim=32, probe_layers=1, probe_heads=4, use_uncertainty_weighting=True, feature_dims=_tiny_fdims())
         mdl = QuantumVisionLLM(cfg)
-        opt, _ = build_optimizer_and_scheduler(mdl, lr=3e-4, llm_lr=5e-5, weight_decay=1e-2, max_steps=10, packer_lr_scale=0.60, gate_lr_scale=10.0)
+        opt, _ = build_optimizer_and_scheduler(mdl, lr=2e-4, llm_lr=5e-5, weight_decay=1e-2, max_steps=10, packer_lr_scale=0.60, gate_lr_scale=1.5)
         no_wd_ids = {id(p) for g in opt.param_groups if g["weight_decay"] == 0.0 for p in g["params"]}
         assert id(mdl.packer.eta_odd_pair) in no_wd_ids
         assert id(mdl.packer.beta_aux_levels) in no_wd_ids
+        assert id(mdl.heads.fsmol_bilinear_scale) in no_wd_ids
         assert mdl.uncertainty_loss is not None
         for lp in mdl.uncertainty_loss.log_vars.values():
             assert id(lp) in no_wd_ids
         gate_lrs = {g["lr"] for g in opt.param_groups for p in g["params"] if p is mdl.packer.eta_odd_pair}
-        assert gate_lrs == {3e-4 * 10.0}, f"Expected 10x gate LR, got {gate_lrs}"
+        assert gate_lrs == {2e-4 * 1.5}, f"Expected 1.5x gate LR, got {gate_lrs}"
+        bilin_lrs = {g["lr"] for g in opt.param_groups for p in g["params"] if p is mdl.heads.fsmol_bilinear_scale}
+        assert bilin_lrs == {2e-4}, f"bilinear_scale must stay at 1x LR, got {bilin_lrs}"
         packer_w = mdl.packer.proj_l0.net[1].weight
         packer_lrs = {g["lr"] for g in opt.param_groups for p in g["params"] if p is packer_w}
-        assert packer_lrs == {3e-4 * 0.60}, f"Expected 0.60x packer LR, got {packer_lrs}"
+        assert packer_lrs == {2e-4 * 0.60}, f"Expected 0.60x packer LR, got {packer_lrs}"
 
 
 def test_p1_reward_monotonicity_diastereomer_cf_and_notebook_syntax() -> None:
@@ -797,11 +803,16 @@ def test_p1_reward_monotonicity_diastereomer_cf_and_notebook_syntax() -> None:
     assert r_both_wrong["consistency"] == 0.0, f"Wrong clean must not get positive consistency bonus: {r_both_wrong}"
     assert r_inv_wrong["consistency"] == -0.25
 
-    # 2. Diastereomer-safe counterfactual: fsmol_stereo_cliff ALWAYS uses swap_pairs=True (never mirror_flip!)
-    b_sc = _make_batch(batch_size=2, benchmark="fsmol_stereo_cliff", is_pair=True)
-    for st in (1, 2, 3, 4):
-        kw = _choose_counterfactual_kwargs(b_sc, st)
-        assert kw["swap_pairs"] is True and kw["mirror_flip"] is False
+    # 2. Diastereomer-safe counterfactual: fsmol_stereo_cliff NEVER uses mirror_flip (alternates swap_pairs & assay_shuffle!)
+    b_sc = _make_batch(batch_size=4, benchmark="fsmol_stereo_cliff", is_pair=True)
+    saw_swap = False
+    saw_ashuf = False
+    for st in (0, 1, 2, 3):
+        kw, use_ashuf = _choose_counterfactual_kwargs(b_sc, st)
+        assert kw["mirror_flip"] is False
+        saw_swap = saw_swap or bool(kw["swap_pairs"])
+        saw_ashuf = saw_ashuf or bool(use_ashuf)
+    assert saw_swap and saw_ashuf, "fsmol_stereo_cliff must alternate swap_pairs and assay_shuffle"
 
     # 3. Stratified generation sampling across multiple assays
     zs_recs = [
@@ -859,14 +870,14 @@ def test_v2_unimol2_fusion_bilinear_antisymmetry_tie_guard_and_sampler() -> None
     # Bilinear deltas (sc_pos - sc_base) and (sc_neg - sc_base) MUST be exact negatives!
     assert torch.allclose((sc_pos - sc_base) + (sc_neg - sc_base), torch.zeros(4), atol=1e-5)
 
-    # 4. Gently opened Chem-DeepStack gates
+    # 4. v3 gently opened Chem-DeepStack gates (gamma_attn=0.02, gamma_ffn=0.00 + Flamingo diff FFN)
     br = ChemDeepStackBridge(d_level=32, d_llm=64, num_tokens=4, d_attn=32, num_heads=4)
-    assert abs(float(br.injectors[0].gamma_attn.item()) - 0.10) < 1e-6
-    assert abs(float(br.injectors[0].gamma_ffn.item()) - 0.05) < 1e-6
+    assert abs(float(br.injectors[0].gamma_attn.item()) - 0.02) < 1e-6
+    assert abs(float(br.injectors[0].gamma_ffn.item()) - 0.00) < 1e-6
 
-    # 5. AssayAwareBalancedBatchSampler: 60/25/15 proportions + 4 pos + 4 neg single-assay packing at bs=8
+    # 5. v3 AssayAwareBalancedBatchSampler: 65/20/15 proportions + multi-assay packing (4 distinct assays at bs=8!)
     recs = []
-    for a in range(5):
+    for a in range(8):
         for k in range(6):
             recs.append({"benchmark": "fsmol_zeroshot", "target_value": 1, "metadata": {"assay_chembl_id": f"A{a}"}})
             recs.append({"benchmark": "fsmol_zeroshot", "target_value": 0, "metadata": {"assay_chembl_id": f"A{a}"}})
@@ -881,9 +892,336 @@ def test_v2_unimol2_fusion_bilinear_antisymmetry_tie_guard_and_sampler() -> None
         if bm == "fsmol_zeroshot":
             aids = {recs[i]["metadata"]["assay_chembl_id"] for i in batch_idx}
             ys = [recs[i]["target_value"] for i in batch_idx]
-            assert len(aids) == 1, f"Expected single-assay batch of 8, got assays={aids}"
-            assert sum(ys) == 4, f"Expected 4 pos + 4 neg (16 pairs), got {sum(ys)} pos"
-    assert bm_counts["fsmol_zeroshot"] == 12 and bm_counts["fsmol_stereo_cliff"] == 5 and bm_counts["chidek_optical"] == 3, bm_counts
+            assert len(aids) == 4, f"Expected 4 distinct assays in bs=8 batch, got {len(aids)}: {aids}"
+            assert sum(ys) == 4, f"Expected 4 pos + 4 neg (1 pos + 1 neg per assay), got {sum(ys)} pos"
+    assert bm_counts["fsmol_zeroshot"] == 13 and bm_counts["fsmol_stereo_cliff"] == 4 and bm_counts["chidek_optical"] == 3, bm_counts
+
+
+def test_v3_span_split_invariance_zero_truncation_and_ple_pad() -> None:
+    from quvis_pharm.train import QuantumBatchCollator
+
+    try:
+        from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration, Qwen3_5TextConfig, Qwen3_5VisionConfig
+    except Exception:
+        pytest.skip("transformers Qwen3_5 classes not available in this environment")
+        return
+
+    # 1. Verify collator NEVER truncates Span 2 ("\nAnswer: <answer>") and preserves non-empty Span 1
+    #    even on 2000-char bioassay at tight max_seq_len=160!
+    tok = TinyTokenizer(vocab_size=256)
+    coll = QuantumBatchCollator(mode="llm_full", tokenizer=tok, max_seq_len=160, include_targets_in_lm=True)
+    long_assay = "Bioassay: [Target: Human EGFR kinase] " + ("potency IC50 measurement in recombinant assay " * 60)
+    m_a = _make_chiral_mol(seed=71)
+    item = {
+        "task_id": "t_long",
+        "benchmark": "fsmol_zeroshot",
+        "mol_ids": ["mol_71"],
+        "mol_a": m_a,
+        "mol_b": None,
+        "smiles": "CC(O)F",
+        "assay_text": long_assay,
+        "assay_chembl_id": "CHEMBL_LONG",
+        "target_chembl_id": "CHEMBL203",
+        "target_esm2": torch.randn(32),
+        "has_target_esm2": True,
+        "support_mols": [],
+        "support_labels": [],
+        "support_pacts": [],
+        "prompt_text": f"{long_assay}\nCompound (non-isomeric SMILES: CC(O)F). Active or Inactive?",
+        "question_text": "Compound (non-isomeric SMILES: CC(O)F). Active or Inactive?",
+        "target_text": "Active",
+        "assay_id_int": 999,
+        "pair_id": "",
+        "subset": "",
+        "is_cliff": False,
+        "stereo_group_key": "",
+        "y_cls": 1.0,
+        "y_reg": 0.5,
+    }
+    b = coll([item])
+    assert b["span1_ids"] is not None and b["span2_ids"] is not None
+    assert int(b["span1_lens"][0].item()) >= 16, f"Span 1 must remain non-empty, got {b['span1_lens']}"
+    expected_s2_tail = tok.encode("\nAnswer: <answer>", add_special_tokens=False)
+    actual_s2 = b["span2_ids"][0, : int(b["span2_lens"][0].item())].tolist()
+    assert actual_s2[-len(expected_s2_tail) :] == expected_s2_tail, "Span 2 tail was truncated!"
+    assert int(b["span1_lens"][0].item()) + int(b["span2_lens"][0].item()) + int(b["target_span_lens"][0].item()) <= 160
+
+    # 2. Verify causal Span-1 h_assay is 100% mathematically invariant to molecule zeroing & mirror flip!
+    tcfg = Qwen3_5TextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        max_position_embeddings=256,
+    )
+    vcfg = Qwen3_5VisionConfig(depth=1, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64)
+    tiny_llm = Qwen3_5ForConditionalGeneration(Qwen3_5Config(text_config=tcfg, vision_config=vcfg))
+    fdims = _tiny_fdims()
+    fdims.target_esm2_dim = 32
+    fdims.has_target_esm2 = True
+    cfg = ModelConfig(
+        mode="llm_full",
+        arm="quantum_vision",
+        bridge="chem_deepstack",
+        d_level=32,
+        num_bridge_tokens=4,
+        lora_r=4,
+        lora_alpha=8,
+        dtype="fp32",
+        gradient_checkpointing=False,
+        feature_dims=fdims,
+    )
+    model = QuantumVisionLLM(cfg, llm_model=tiny_llm, tokenizer=tok).eval()
+    assert model._get_ple_pad_token_id() != tok.eos_token_id, "PLE pad token MUST NEVER be eos_token_id!"
+
+    with torch.no_grad():
+        pkt_c = model.packer(b["mol_a"], b["mol_b"], torch.device("cpu"), perturb_mode="none", mirror_flip=False)
+        pkt_z = model.packer(b["mol_a"], b["mol_b"], torch.device("cpu"), perturb_mode="zero", mirror_flip=False)
+        pkt_m = model.packer(b["mol_a"], b["mol_b"], torch.device("cpu"), perturb_mode="none", mirror_flip=True)
+        _, ha_c, _, _ = model._run_llm_forward(b, model.bridge(pkt_c))
+        model.clear_bridge_context()
+        _, ha_z, _, _ = model._run_llm_forward(b, model.bridge(pkt_z))
+        model.clear_bridge_context()
+        _, ha_m, _, _ = model._run_llm_forward(b, model.bridge(pkt_m))
+        model.clear_bridge_context()
+    assert (ha_c - ha_z).abs().max().item() < 1e-5, f"h_assay leaked molecule under zero control: {(ha_c - ha_z).abs().max().item()}"
+    assert (ha_c - ha_m).abs().max().item() < 1e-5, f"h_assay leaked molecule under mirror flip: {(ha_c - ha_m).abs().max().item()}"
+
+
+def test_v3_e3nn_l2_so3_covariance_packer_parity_and_dipole_chiral() -> None:
+    from quvis_pharm.model import _real_l2_to_sym_traceless_3x3
+
+    # 1. Exact SO(3) covariance of e3nn y-polar L=2 tensor mapping:
+    #    For a rank-2 tensor T = v v^T - (1/3)||v||^2 I built from vector v, rotating v -> R v
+    #    MUST rotate T(Y_2(v)) identically to R T(Y_2(v)) R^T!
+    def _e3nn_y2(v: torch.Tensor) -> torch.Tensor:
+        x, y, z = v[..., 0], v[..., 1], v[..., 2]
+        s3 = math.sqrt(3.0)
+        return torch.stack(
+            [s3 * x * z, s3 * x * y, 0.5 * (2.0 * y * y - x * x - z * z), s3 * y * z, 0.5 * s3 * (z * z - x * x)],
+            dim=-1,
+        )
+
+    g = torch.Generator().manual_seed(17)
+    v = torch.randn((5, 3), generator=g)
+    R = _random_so3_matrix(torch.Generator().manual_seed(23), torch.device("cpu"))
+    T_orig = _real_l2_to_sym_traceless_3x3(_e3nn_y2(v))
+    T_rot_in = _real_l2_to_sym_traceless_3x3(_e3nn_y2(v @ R.T))
+    T_rot_out = torch.einsum("ij,bjk,lk->bil", R, T_orig, R)
+    cov_err = (T_rot_in - T_rot_out).abs().max().item()
+    assert cov_err < 1e-5, f"e3nn L=2 SO(3) covariance broken: {cov_err}"
+
+    # 2. Packer global_even (0e) vs global_odd (0o) parity + heavy-atom-only Uni-Mol2 pooling + local_dipole*e3 odd flip
+    fdims = _tiny_fdims()
+    pk = ChemFeaturePacker(arm="quantum_vision", feature_dims=fdims, d_level=32).eval()
+    m1 = _make_chiral_mol(seed=41)
+    m1["local_dipole"] = torch.randn((6, 3), generator=torch.Generator().manual_seed(42))
+    # Zero out H rows (indices 4,5 have z=1) vs corrupt H rows in unimol_atom -> heavy-atom pooling must ignore H rows!
+    m1_h_corrupt = dict(m1)
+    ua_cor = m1["unimol_atom"].clone()
+    ua_cor[4:] = 9999.0
+    m1_h_corrupt["unimol_atom"] = ua_cor
+    # Verify ext_unimol_atom pools ONLY heavy atoms (z > 1) so zero-padded H rows never dilute Uni-Mol2!
+    _, _, _, _, _, _, ext_uni_clean, _, _, _, _, _ = pk._pack_single_side([m1], torch.device("cpu"), mirror_flip=False)
+    _, _, _, _, _, _, ext_uni_hcor, _, _, _, _, _ = pk._pack_single_side([m1_h_corrupt], torch.device("cpu"), mirror_flip=False)
+    assert ext_uni_clean is not None and ext_uni_hcor is not None
+    assert torch.allclose(ext_uni_clean, ext_uni_hcor, atol=1e-5), "Heavy-atom Uni-Mol2 pooling leaked H rows!"
+
+    # Exact parity: global_even is strictly 0e (+1 under P=-I), global_odd is strictly 0o (-1 under P=-I)!
+    pkt_clean = pk([m1], None, torch.device("cpu"), mirror_flip=False)
+    pkt_mir = pk([m1], None, torch.device("cpu"), mirror_flip=True)
+    assert (pkt_clean.global_even - pkt_mir.global_even).abs().max().item() < 1e-5, "global_even broke 0e parity!"
+    assert (pkt_clean.global_odd + pkt_mir.global_odd).abs().max().item() < 1e-5, "global_odd broke 0o parity!"
+    assert pkt_clean.global_odd.abs().max().item() > 1e-5, "global_odd must be nonzero on chiral molecule!"
+
+
+def test_v3_infonce_queue_assay_shuffle_and_support_stereo_antisymmetry() -> None:
+    from quvis_pharm.eval_suite import _build_global_assay_shuffle, _build_global_mol_shuffle
+    from quvis_pharm.model import TaskReadoutHeads
+    from quvis_pharm.train import CrossAssayInfoNCEQueue, _make_assay_shuffle_batch
+
+    # 1. CrossAssayInfoNCEQueue produces finite contrastive loss + non-zero gradients on z_assay & z_chem
+    q = CrossAssayInfoNCEQueue(max_size=64)
+    za = torch.nn.functional.normalize(torch.randn(4, 32), dim=-1).requires_grad_(True)
+    zc = torch.nn.functional.normalize(torch.randn(4, 32), dim=-1).requires_grad_(True)
+    aids = torch.tensor([1, 1, 2, 2], dtype=torch.long)
+    y = torch.tensor([1.0, 0.0, 1.0, 0.0])
+    loss_nce = q.compute_loss(za, zc, aids, y, scale=torch.tensor(2.0))
+    assert torch.isfinite(loss_nce) and float(loss_nce.item()) > 0.0
+    loss_nce.backward()
+    assert za.grad is not None and za.grad.abs().sum().item() > 0.0
+    assert zc.grad is not None and zc.grad.abs().sum().item() > 0.0
+    q.enqueue(za, zc, aids, y)
+    assert q.q_assay is not None and q.q_assay.shape[0] == 4
+
+    # 2. _make_assay_shuffle_batch deranges assay_text, target_esm2, AND support_mols together across distinct assays
+    b = _make_batch(batch_size=4, benchmark="fsmol_stereo_cliff", is_pair=True)
+    b["target_chembl_ids"] = ["T0", "T0", "T1", "T1"]
+    b["target_esm2"] = torch.tensor([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])
+    b["has_target_esm2"] = torch.ones(4, dtype=torch.bool)
+    b["support_mols"] = [["s0"], ["s0"], ["s1"], ["s1"]]
+    b["support_labels"] = [[1], [1], [0], [0]]
+    b["support_pacts"] = [[8.0], [8.0], [5.0], [5.0]]
+    b_shuf = _make_assay_shuffle_batch(b, generator=torch.Generator().manual_seed(7))
+    assert b_shuf is not None
+    for i in range(4):
+        assert b_shuf["assay_chembl_ids"][i] != b["assay_chembl_ids"][i]
+        assert not torch.allclose(b_shuf["target_esm2"][i], b["target_esm2"][i])
+        assert b_shuf["support_mols"][i] != b["support_mols"][i]
+
+    # 3. eval_suite shuffle deranges non_isomeric_smiles too (fixes shuffle_with_smiles leak!)
+    recs_ev = [
+        {"mol_ids": [f"m{i}"], "assay_text": f"Assay {i}", "metadata": {"assay_chembl_id": f"A{i}", "non_isomeric_smiles": f"C{'C'*i}O", "target_chembl_id": f"T{i}", "support_mol_ids": [f"sup{i}"]}}
+        for i in range(4)
+    ]
+    m_shuf, s_shuf = _build_global_mol_shuffle(recs_ev, seed=42)
+    assert all(m_shuf[i] != recs_ev[i]["mol_ids"] and s_shuf[i] != recs_ev[i]["metadata"]["non_isomeric_smiles"] for i in range(4))
+    a_shuf, t_shuf, sup_shuf = _build_global_assay_shuffle(recs_ev, seed=42)
+    assert all(a_shuf[i] != recs_ev[i]["assay_text"] and t_shuf[i] != recs_ev[i]["metadata"]["target_chembl_id"] and sup_shuf[i] != recs_ev[i]["metadata"] for i in range(4))
+
+    # 4. Support-conditioned fsmol_stereo_cliff readout maintains exact pair-swap antisymmetry on BOTH logits & delta_pact
+    #    and chidek_optical odd head preserves exact parity antisymmetry!
+    heads = TaskReadoutHeads(d_hidden=64, d_atom=32, dropout=0.0).eval()
+    h = torch.randn(3, 64)
+    c = torch.randn(3, 32)
+    se = torch.randn(3, 32)
+    so = torch.randn(3, 32)
+    out_pos = heads.predict_benchmark("fsmol_stereo_cliff", h, h_assay=h, chem_pooled=c, support_even=se, support_odd=so)
+    out_neg = heads.predict_benchmark("fsmol_stereo_cliff", h, h_assay=h, chem_pooled=-c, support_even=se, support_odd=so)
+    out_base = heads.predict_benchmark("fsmol_stereo_cliff", h, h_assay=h, chem_pooled=None, support_even=se, support_odd=so)
+    assert torch.allclose((out_pos["logits"] - out_base["logits"]) + (out_neg["logits"] - out_base["logits"]), torch.zeros(3), atol=1e-5)
+    assert torch.allclose(out_pos["delta_pact"] + out_neg["delta_pact"], torch.zeros(3), atol=1e-5)
+    assert out_pos["delta_pact"].abs().max().item() > 1e-4
+
+    ck_pos = heads.predict_benchmark("chidek_optical", h, chem_odd=c)["logits"]
+    ck_neg = heads.predict_benchmark("chidek_optical", h, chem_odd=-c)["logits"]
+    ck_base = heads.predict_benchmark("chidek_optical", h, chem_odd=None)["logits"]
+    assert torch.allclose((ck_pos - ck_base) + (ck_neg - ck_base), torch.zeros(3), atol=1e-5)
+
+
+def test_v3_rebuild_review_regressions() -> None:
+    from quvis_pharm.encoders import _cache_entry_matches_mol
+    from quvis_pharm.model import (
+        DeepStackGatedInjector,
+        TaskReadoutHeads,
+        _BuiltinChiralSE3Scalarizer,
+    )
+    from quvis_pharm.train import CrossAssayInfoNCEQueue, QuantumMolDataset
+
+    fdims = _tiny_fdims()
+    m1 = _make_chiral_mol(seed=81)
+
+    # 1. [R1-P0.1 & P0.5] --no-pareto-fusion runs cleanly AND preserves exact 0e parity on global_even!
+    for arm in ("quantum_vision", "electronic_only"):
+        pk_np = ChemFeaturePacker(arm=arm, feature_dims=fdims, d_level=32, use_pareto_fusion=False).eval()
+        p_c = pk_np([m1], None, torch.device("cpu"), mirror_flip=False)
+        p_m = pk_np([m1], None, torch.device("cpu"), mirror_flip=True)
+        assert (p_c.global_even - p_m.global_even).abs().max().item() < 1e-5, f"{arm} broke 0e parity with use_pareto_fusion=False"
+
+    # 2. [R1-P0.2] _BuiltinChiralSE3Scalarizer runs cleanly with h_l2 AND pos (N > 1)
+    bi = _BuiltinChiralSE3Scalarizer(c_l1=8, c_l2=4, out_dim=32).eval()
+    bi_out = bi(
+        h_l1=m1["mace_l1"].unsqueeze(0),
+        h_l2=m1["mace_l2"].unsqueeze(0),
+        pos=m1["pos"].unsqueeze(0),
+        atom_mask=torch.ones((1, 6), dtype=torch.bool),
+    )
+    assert torch.isfinite(bi_out["pseudoscalars"]).all() and torch.isfinite(bi_out["edge_transitions"]).all()
+    assert bi_out["frames"].shape == (1, 6, 3, 3)
+
+    # 3. [R1-P0.3 & P1.1] Flamingo difference FFN has EXACT 0.0 noise in train() mode when gamma_attn==0,
+    #    and scales Qwen4 Hyper-Connections (hc_count=4) proportionally to stream RMS!
+    inj = DeepStackGatedInjector(d_llm=32, d_chem=16, d_attn=16, num_heads=4, dropout=0.5).train()
+    with torch.no_grad():
+        inj.gamma_attn.fill_(0.0)
+        inj.gamma_ffn.fill_(1.0)
+    h_in = torch.randn(2, 5, 32)
+    c_in = torch.randn(2, 4, 16)
+    c_mask = torch.ones((2, 4), dtype=torch.bool)
+    out_zero_attn = inj(h_in, c_in, c_mask)
+    assert (out_zero_attn - h_in).abs().max().item() == 0.0, "Unpaired FFN dropout leaked noise at gamma_attn=0!"
+    # Hyper-Connections RMS scaling check
+    with torch.no_grad():
+        inj.gamma_attn.fill_(0.02)
+        inj.gamma_ffn.fill_(0.0)
+    inj.eval()
+    h_hc = torch.randn(1, 4, 32 * 4) * 20.0
+    out_hc = inj(h_hc, c_in[:1], c_mask[:1])
+    rel_hc = (out_hc - h_hc).pow(2).mean().sqrt().item() / h_hc.pow(2).mean().sqrt().item()
+    assert rel_hc > 0.005, f"Qwen4 Hyper-Connections delta over-attenuated: rel_hc={rel_hc}"
+
+    # 4. [R1-P1.2 & P1.3] encode_support_context skips empty cache-miss placeholders, preserves strong inactive weight,
+    #    and TaskReadoutHeads normalizes support_even / support_odd separately (zero mean shift into E(3) odd=0)!
+    pk_qv = ChemFeaturePacker(arm="quantum_vision", feature_dims=fdims, d_level=32).eval()
+    se_miss, so_miss, hs_miss = pk_qv.encode_support_context(
+        [[{"mol_id": "missing_sup"}]], [[1]], [[7.5]], device=torch.device("cpu")
+    )
+    assert not bool(hs_miss.any().item()) and se_miss.abs().sum().item() == 0.0 and so_miss.abs().sum().item() == 0.0
+    se_strong, _, _ = pk_qv.encode_support_context([[m1]], [[0]], [[4.0]], device=torch.device("cpu"))
+    se_border, _, _ = pk_qv.encode_support_context([[m1]], [[0]], [[6.4]], device=torch.device("cpu"))
+    assert se_strong.norm().item() > se_border.norm().item(), "Strong inactive (pAct=4.0) must outweigh borderline inactive (pAct=6.4)"
+    heads = TaskReadoutHeads(d_hidden=64, d_atom=32, dropout=0.0).eval()
+    so_zero = torch.zeros(2, 32)
+    assert heads.cliff_sup_odd_norm(so_zero).abs().max().item() == 0.0
+
+    # 5. [R1-P1.4] On-the-fly local_dipole fallback (v2 AIMNet2 cache lacking "local_dipole") preserves exact 0o parity
+    m_v2 = dict(m1)
+    m_v2.pop("local_dipole", None)
+    p_c2 = pk_qv([m_v2], None, torch.device("cpu"), mirror_flip=False)
+    p_m2 = pk_qv([m_v2], None, torch.device("cpu"), mirror_flip=True)
+    assert (p_c2.global_odd + p_m2.global_odd).abs().max().item() < 1e-5
+
+    # 6. [R2-P0.2 & P1.7] Support summary lives in Span 1 (swapped by assay_shuffle) & short SMILES "CO" doesn't corrupt "COX-2"
+    cache = FeatureCacheStore()
+    cache.entries["m1"] = m1
+    cache.entries["sup1"] = m1
+    rec_cox = {
+        "task_id": "t_cox",
+        "benchmark": "fsmol_stereo_cliff",
+        "mol_ids": ["m1", "m1"],
+        "assay_text": "Inhibition of human COX-2 enzyme.",
+        "question_with_smiles": "Isomers (non-isomeric SMILES: CO). A or B?",
+        "question_blind": "Isomers. A or B?",
+        "target_value": 1,
+        "target_text": "A",
+        "metadata": {
+            "assay_chembl_id": "A_COX",
+            "non_isomeric_smiles": "CO",
+            "support_mol_ids": ["sup1"],
+            "support_labels": [1],
+            "support_pacts": [8.2],
+        },
+    }
+    ds_cox = QuantumMolDataset(
+        [rec_cox], cache, prompt_mode="with_smiles", smiles_override=["CCCC"], support_override=[{"support_mol_ids": [], "support_labels": [], "support_pacts": []}]
+    )
+    it_cox = ds_cox[0]
+    assert "COX-2" in it_cox["assay_text"], f"Short SMILES 'CO' corrupted COX-2: {it_cox['assay_text']}"
+    assert "(non-isomeric SMILES: CCCC)" in it_cox["question_text"]
+    assert "Support ligands" not in it_cox["assay_text"] and "Support ligands" not in it_cox["question_text"]
+
+    # 7. [R3-P1.2 & R3-P0.2] CrossAssayInfoNCEQueue rejects NaN & keeps freshest entry; geometry-verified resume catches shifts
+    q = CrossAssayInfoNCEQueue(max_size=16)
+    z_old = torch.tensor([[1.0, 0.0]])
+    z_new = torch.tensor([[0.0, 1.0]])
+    q.enqueue(z_old, z_old, torch.tensor([10]), torch.tensor([1.0]))
+    q.enqueue(z_new, z_new, torch.tensor([10]), torch.tensor([1.0]))
+    q.enqueue(torch.tensor([[float("nan"), 0.0]]), z_new, torch.tensor([11]), torch.tensor([1.0]))
+    assert q.q_assay is not None and q.q_assay.shape[0] == 2, "NaN enqueue must be ignored"
+    # Geometry-verified cache hit check
+    import numpy as np
+    c_map = {"m_geo": {"coords": torch.zeros((4, 3), dtype=torch.float32), "h_l0": torch.zeros((4, 8))}}
+    assert _cache_entry_matches_mol(c_map, {"mol_id": "m_geo", "symbols": ["C", "N", "O", "F"], "coords": np.zeros((4, 3), dtype=np.float32)})
+    assert not _cache_entry_matches_mol(c_map, {"mol_id": "m_geo", "symbols": ["C", "N", "O", "F"], "coords": np.ones((4, 3), dtype=np.float32)})
 
 
 if __name__ == "__main__":
@@ -902,6 +1240,10 @@ if __name__ == "__main__":
         test_p0_live_multistep_molpo_training_and_optimizer_groups,
         test_p1_reward_monotonicity_diastereomer_cf_and_notebook_syntax,
         test_v2_unimol2_fusion_bilinear_antisymmetry_tie_guard_and_sampler,
+        test_v3_span_split_invariance_zero_truncation_and_ple_pad,
+        test_v3_e3nn_l2_so3_covariance_packer_parity_and_dipole_chiral,
+        test_v3_infonce_queue_assay_shuffle_and_support_stereo_antisymmetry,
+        test_v3_rebuild_review_regressions,
     ]
     for fn in tests:
         print(f"[RUN] {fn.__name__} ...", end=" ", flush=True)

@@ -777,10 +777,20 @@ class ChiralSE3Scalarizer(nn.Module):
         )
         if self.pseudo_norm is not None:
             fused_parts.append(ps_normed)
+        frame_normed = (
+            self.frame_norm(frame_proj)
+            if self.frame_norm is not None
+            else frame_proj
+        )
         if self.frame_norm is not None:
-            fused_parts.append(self.frame_norm(frame_proj))
+            fused_parts.append(frame_normed)
+        trans_normed = (
+            self.trans_norm(frame_transitions)
+            if self.trans_norm is not None
+            else frame_transitions
+        )
         if self.trans_norm is not None:
-            fused_parts.append(self.trans_norm(frame_transitions))
+            fused_parts.append(trans_normed)
 
         fused_in = torch.cat(fused_parts, dim=-1)
         out = self.fusion_head(fused_in)
@@ -790,8 +800,8 @@ class ChiralSE3Scalarizer(nn.Module):
                 "out": out,
                 "even_0e": even_0e,
                 "pseudoscalars_0o": ps_normed,
-                "frame_proj": frame_proj,
-                "frame_transitions": frame_transitions,
+                "frame_proj": frame_normed,
+                "frame_transitions": trans_normed,
             }
             if frames is not None:
                 result["frames"] = frames

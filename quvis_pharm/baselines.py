@@ -258,6 +258,26 @@ def _evaluate_clamp_style_on_tasks(
             if perm_idx[i] == i:
                 j = (i + 1) % n
                 perm_idx[i], perm_idx[j] = perm_idx[j], perm_idx[i]
+        if control == "assay_shuffle":
+            aids = [str((t.get("metadata") or {}).get("assay_chembl_id") or "") for t in tasks]
+            if len(set(aids)) > 1:
+                for i in range(n):
+                    if aids[int(perm_idx[i])] == aids[i]:
+                        for off in range(1, n):
+                            cand = (int(perm_idx[i]) + off) % n
+                            if aids[cand] != aids[i]:
+                                perm_idx[i] = cand
+                                break
+        elif control == "shuffle":
+            msets = [set(t.get("mol_ids") or []) for t in tasks]
+            if len({frozenset(s) for s in msets}) > 1:
+                for i in range(n):
+                    if msets[int(perm_idx[i])] == msets[i]:
+                        for off in range(1, n):
+                            cand = (int(perm_idx[i]) + off) % n
+                            if msets[cand] != msets[i]:
+                                perm_idx[i] = cand
+                                break
 
     instances: List[Dict[str, Any]] = []
     with torch.no_grad():
@@ -296,7 +316,7 @@ def _evaluate_clamp_style_on_tasks(
             return compute_fsmol_per_assay_metrics(instances), instances
 
         elif benchmark == "fsmol_stereo_cliff":
-            fps_a, fps_b, txts = [], [], []
+            fps_a, fps_b, txts, proto_diffs = [], [], [], []
             for i, t in enumerate(tasks):
                 m_src = tasks[int(perm_idx[i])] if control == "shuffle" else t
                 a_src = tasks[int(perm_idx[i])] if control == "assay_shuffle" else t
@@ -308,9 +328,29 @@ def _evaluate_clamp_style_on_tasks(
                 fps_a.append(fa)
                 fps_b.append(fb)
                 txts.append(_get_txt(str(a_src.get("assay_text") or "")))
+                # Optional fair k-shot 2D prototype differential when support_mol_ids are present
+                s_meta = a_src.get("metadata") or {}
+                s_ids = s_meta.get("support_mol_ids") or []
+                s_lbls = s_meta.get("support_labels") or []
+                if s_ids and control != "zero":
+                    na = float(np.linalg.norm(fa)) + 1e-8
+                    nb = float(np.linalg.norm(fb)) + 1e-8
+                    p_sc = 0.0
+                    for smid, slbl in zip(s_ids, s_lbls):
+                        fs = _get_fp(str(smid))
+                        ns = float(np.linalg.norm(fs)) + 1e-8
+                        sgn = 1.0 if int(slbl) == 1 else -1.0
+                        p_sc += sgn * (float(np.dot(fa, fs)) / (na * ns) - float(np.dot(fb, fs)) / (nb * ns))
+                    proto_diffs.append(p_sc / max(len(s_ids), 1))
+                else:
+                    proto_diffs.append(0.0)
             la = model(torch.from_numpy(np.stack(fps_a, axis=0)).to(device), torch.from_numpy(np.stack(txts, axis=0)).to(device))
             lb = model(torch.from_numpy(np.stack(fps_b, axis=0)).to(device), torch.from_numpy(np.stack(txts, axis=0)).to(device))
             diff = (la - lb).cpu().numpy()
+            proto_arr = np.asarray(proto_diffs, dtype=np.float64)
+            # Combine zero-shot diff with k-shot 2D prototype signal when chirality & support are active
+            if use_chirality and float(np.max(np.abs(proto_arr))) > 1e-12:
+                diff = diff + 2.0 * proto_arr
             probs = 1.0 / (1.0 + np.exp(-np.clip(diff, -30.0, 30.0)))
             for i, t in enumerate(tasks):
                 yt = int(t["target_value"])
@@ -326,6 +366,7 @@ def _evaluate_clamp_style_on_tasks(
                         "control": control,
                         "pair_id": meta.get("pair_id", ""),
                         "subset": meta.get("stereo_relation", ""),
+                        "assay_chembl_id": meta.get("assay_chembl_id", ""),
                         "y_true": yt,
                         "y_pred": yp,
                         "prob": round(pr, 6),
@@ -338,6 +379,10 @@ def _evaluate_clamp_style_on_tasks(
             auroc = float(roc_auc_score(y_true, p_arr)) if len(set(y_true)) >= 2 else 0.5
             en_rows = [x for x in instances if x["subset"] == "enantiomer"]
             di_rows = [x for x in instances if x["subset"] == "diastereomer"]
+            by_assay_acc: Dict[str, List[float]] = defaultdict(list)
+            for x in instances:
+                by_assay_acc[str(x.get("assay_chembl_id") or "unknown")].append(1.0 if x["correct"] else 0.0)
+            macro_acc = float(np.mean([float(np.mean(v)) for v in by_assay_acc.values()])) if by_assay_acc else acc
             by_pair: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
             for x in instances:
                 if x["pair_id"]:
@@ -353,6 +398,7 @@ def _evaluate_clamp_style_on_tasks(
             return (
                 {
                     "acc": acc,
+                    "macro_acc": macro_acc,
                     "auroc": auroc,
                     "enantiomer_acc": float(np.mean([x["correct"] for x in en_rows])) if en_rows else 0.5,
                     "diastereomer_acc": float(np.mean([x["correct"] for x in di_rows])) if di_rows else 0.5,

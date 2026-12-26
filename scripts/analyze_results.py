@@ -33,6 +33,7 @@ SECONDARY_METRICS: Dict[str, List[Tuple[str, str]]] = {
     "fsmol_stereo_cliff": [
         ("enantiomer_acc", "Enantiomer Acc ↑"),
         ("diastereomer_acc", "Diastereomer Acc ↑"),
+        ("macro_acc", "Macro Acc ↑"),
         ("mirror_consistency_rate", "MCR ↑"),
         ("auroc", "AUROC ↑"),
     ],

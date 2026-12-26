@@ -153,6 +153,8 @@ class FeatureDims:
     has_aimnet: bool = True
     has_forces: bool = False
     has_dipole: bool = True
+    target_esm2_dim: int = 0
+    has_target_esm2: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -202,7 +204,7 @@ class ModelConfig:
     use_raw_energy: bool = False
     use_extensive_stream: bool = True
     use_pareto_fusion: bool = True
-    use_uncertainty_weighting: bool = True
+    use_uncertainty_weighting: bool = False
     use_boltzmann_pool: bool = False
     num_moleculeace_targets: int = 64
     random_encoder_seed: int = 2026
@@ -240,6 +242,11 @@ class ChemPacket:
     diff_mask: torch.Tensor  # (B, S_chem) bool
     diff_levels: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
     global_summary: Optional[torch.Tensor] = None  # (B, d_level)
+    global_even: Optional[torch.Tensor] = None  # (B, d_level) pure 0e
+    global_odd: Optional[torch.Tensor] = None  # (B, d_level) pure 0o
+    support_even: Optional[torch.Tensor] = None  # (B, d_level) k-shot 3D support 0e prototype
+    support_odd: Optional[torch.Tensor] = None  # (B, d_level) k-shot 3D support 0o pocket handedness
+    has_support: Optional[torch.Tensor] = None  # (B,) bool
     has_chem: bool = True
     # Original per-atom layout for molecule A (used by RegioSQM20 pointer head)
     mol_a_atom_states: Optional[torch.Tensor] = None  # (B, N_a_max, d_level)
@@ -271,6 +278,31 @@ class ChemPacket:
             global_summary=(
                 self.global_summary.detach().clone()
                 if self.global_summary is not None
+                else None
+            ),
+            global_even=(
+                self.global_even.detach().clone()
+                if self.global_even is not None
+                else None
+            ),
+            global_odd=(
+                self.global_odd.detach().clone()
+                if self.global_odd is not None
+                else None
+            ),
+            support_even=(
+                self.support_even.detach().clone()
+                if self.support_even is not None
+                else None
+            ),
+            support_odd=(
+                self.support_odd.detach().clone()
+                if self.support_odd is not None
+                else None
+            ),
+            has_support=(
+                self.has_support.clone()
+                if self.has_support is not None
                 else None
             ),
             has_chem=self.has_chem,
@@ -486,15 +518,16 @@ def _deterministic_seed_from_id(mol_id: str, base_seed: int) -> int:
 # ---------------------------------------------------------------------------
 
 def _real_l2_to_sym_traceless_3x3(h_l2: torch.Tensor) -> torch.Tensor:
-    """Map 5 real l=2 components (..., C, 5) to symmetric traceless 3x3 tensors (..., C, 3, 3)."""
+    """Map 5 real e3nn y-polar l=2 components [xz, xy, 2y^2-x^2-z^2, yz, z^2-x^2]
+    (..., C, 5) to symmetric traceless 3x3 tensors (..., C, 3, 3) matching MACE/e3nn SO(3)."""
     c0, c1, c2, c3, c4 = h_l2.unbind(dim=-1)
     inv_sqrt3 = 1.0 / math.sqrt(3.0)
-    t_xx = -inv_sqrt3 * c2 + c4
-    t_yy = -inv_sqrt3 * c2 - c4
-    t_zz = 2.0 * inv_sqrt3 * c2
-    t_xy = c0
-    t_yz = c1
-    t_xz = c3
+    t_xx = -inv_sqrt3 * c2 - c4
+    t_yy = 2.0 * inv_sqrt3 * c2
+    t_zz = -inv_sqrt3 * c2 + c4
+    t_xz = c0
+    t_xy = c1
+    t_yz = c3
     row0 = torch.stack([t_xx, t_xy, t_xz], dim=-1)
     row1 = torch.stack([t_xy, t_yy, t_yz], dim=-1)
     row2 = torch.stack([t_xz, t_yz, t_zz], dim=-1)
@@ -673,7 +706,7 @@ class _BuiltinChiralSE3Scalarizer(nn.Module):
                 t2_sym = h_l2
                 # Mix channel axis C -> K2
                 t2_mix = torch.einsum(
-                    "kc,bncab->bnkab",
+                    "kc,bncpq->bnkpq",
                     self.mix_proj_l2.weight,
                     _fit_channel_dim(t2_sym, self.c_l2, (3, 3)),
                 )
@@ -683,7 +716,7 @@ class _BuiltinChiralSE3Scalarizer(nn.Module):
                 t2_mix = _real_l2_to_sym_traceless_3x3(h_l2_mix)  # (B, N, K2, 3, 3)
             t2_norm = torch.sqrt((t2_mix * t2_mix).sum(dim=(-1, -2)) + eps)  # (B, N, K2)
             # Local frame rotation: F^T T F
-            t2_local = torch.einsum("bnca,bnkcd,bndb->bnkab", F_mat, t2_mix, F_mat)
+            t2_local = torch.einsum("bncp,bnkcd,bndq->bnkpq", F_mat, t2_mix, F_mat)
             t2_local = self._safe_signed_log(t2_local) * frame_gate.unsqueeze(-1).unsqueeze(-1)
             # Extract 6 unique symmetric entries (xx, yy, zz, xy, xz, yz)
             sym6 = torch.stack(
@@ -722,7 +755,7 @@ class _BuiltinChiralSE3Scalarizer(nn.Module):
             env = env * pair_valid.to(dtype=dtype)
 
             # Frame transition M_ij = F_i^T F_j: (B, N, N, 3, 3)
-            M_ij = torch.einsum("bica,bjcb->bijab", F_mat, F_mat)
+            M_ij = torch.einsum("bicp,bjcq->bijpq", F_mat, F_mat)
             # Local displacement F_i^T (r_j - r_i) / cutoff: (B, N, N, 3)
             r_local = torch.einsum("bica,bijc->bija", F_mat, rij) / self.cutoff
             # Signed chirality coupling det([e1_i, e1_j, r_ij_hat]) for axial twist
@@ -845,7 +878,7 @@ class _ChiralScalarizerAdapter(nn.Module):
                 out = self._call_external(ext, dummy_l0, dummy_l1, dummy_l2, dummy_pos, dummy_mask)
             if out is None:
                 return False
-            ps, fr, ed, fused = out
+            ps, fr, ed, fused, _ = out
             self.external = ext
             self.uses_external = True
             self._ext_ps_proj = (
@@ -911,14 +944,14 @@ class _ChiralScalarizerAdapter(nn.Module):
         h_l2: Optional[torch.Tensor],
         pos: Optional[torch.Tensor],
         atom_mask: torch.Tensor,
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
         B, N = h_l1.shape[0], h_l1.shape[1]
         device, dtype = h_l1.device, h_l1.dtype
         sig = inspect.signature(ext.forward)
         params = list(sig.parameters.keys())
 
         def _unpack_flat(x_flat: torch.Tensor) -> torch.Tensor:
-            out = torch.zeros((B, N, x_flat.shape[-1]), device=device, dtype=x_flat.dtype)
+            out = torch.zeros((B, N, *x_flat.shape[1:]), device=device, dtype=x_flat.dtype)
             out[atom_mask] = x_flat
             return out
 
@@ -931,6 +964,7 @@ class _ChiralScalarizerAdapter(nn.Module):
                 torch.zeros((B, N, self.frame_dim), device=device, dtype=dtype),
                 torch.zeros((B, N, self.edge_dim), device=device, dtype=dtype),
                 torch.zeros((B, N, self.out_dim), device=device, dtype=dtype),
+                torch.zeros((B, N, 3), device=device, dtype=dtype),
             )
 
         call_kwargs: Dict[str, Any] = {}
@@ -981,13 +1015,21 @@ class _ChiralScalarizerAdapter(nn.Module):
                 fr = fused
             if ed is None:
                 ed = torch.zeros((B, N, self.edge_dim), device=device, dtype=dtype)
-            return ps, fr, ed, fused
+            # Extract axial frame normal e3 (1e): external ChiralSE3Scalarizer stores rows [e1, e2, e3]
+            e3_out: Optional[torch.Tensor] = None
+            fr_mat = res.get("frames")
+            if isinstance(fr_mat, torch.Tensor):
+                if fr_mat.ndim == 3 and fr_mat.shape[-2:] == (3, 3):
+                    e3_out = _unpack_flat(fr_mat[:, 2, :])
+                elif fr_mat.ndim == 4 and fr_mat.shape[:2] == (B, N) and fr_mat.shape[-2:] == (3, 3):
+                    e3_out = fr_mat[:, :, 2, :]
+            return ps, fr, ed, fused, e3_out
 
         if isinstance(res, torch.Tensor):
             tb = _ensure_batched(res)
             if tb is None:
                 return None
-            return tb, tb, torch.zeros((B, N, self.edge_dim), device=device, dtype=dtype), tb
+            return tb, tb, torch.zeros((B, N, self.edge_dim), device=device, dtype=dtype), tb, None
 
         return None
 
@@ -1005,18 +1047,37 @@ class _ChiralScalarizerAdapter(nn.Module):
         if self.uses_external and self.external is not None:
             out = self._call_external(self.external, h_l0, h_l1, h_l2, pos, atom_mask)
             if out is not None:
-                ps, fr, ed, fused = out
+                ps, fr, ed, fused, e3_out = out
                 mask_f = atom_mask.to(dtype=ps.dtype).unsqueeze(-1)
-                return {
+                ret = {
                     "pseudoscalars": self._ext_ps_proj(ps) * mask_f,  # type: ignore[misc]
                     "frame_scalars": self._ext_frame_proj(fr) * mask_f,  # type: ignore[misc]
                     "edge_transitions": self._ext_edge_proj(ed) * mask_f,  # type: ignore[misc]
                     "fused": self._ext_out_proj(fused) * mask_f,  # type: ignore[misc]
                 }
+                if e3_out is not None:
+                    ret["e3"] = e3_out * mask_f
+                return ret
         assert self.builtin is not None
         res = self.builtin(h_l1=h_l1, h_l2=h_l2, pos=pos, atom_mask=atom_mask)
         res["fused"] = res["frame_scalars"]
+        # Builtin scalarizer stores columns [e1, e2, e3]
+        if "frames" in res and res["frames"] is not None:
+            res["e3"] = res["frames"][:, :, :, 2] * atom_mask.to(dtype=res["frames"].dtype).unsqueeze(-1)
         return res
+
+
+class _RMSNormOdd(nn.Module):
+    """Strictly odd RMS normalization: f(-x) == -f(x) and f(0) == 0 with unit RMS scale."""
+
+    def __init__(self, dim: int, eps: float = 1e-2) -> None:
+        super().__init__()
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(max(int(dim), 1)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x / rms) * self.weight
 
 
 # ---------------------------------------------------------------------------
@@ -1210,9 +1271,11 @@ class ChemFeaturePacker(nn.Module):
             dim_l1 += feature_dims.mace_l0
             dim_l2 += feature_dims.mace_l0_final
 
+        aux_dim_l0_odd = 0
+        aux_dim_l0_even = 0
         if self.use_mace_chiral and self.mace_scalarizer is not None:
             if self.use_split_pareto:
-                aux_dim_l0 += self.mace_scalarizer.ps_dim
+                aux_dim_l0_odd += self.mace_scalarizer.ps_dim
                 aux_dim_l1 += self.mace_scalarizer.frame_dim + self.mace_scalarizer.edge_dim
                 aux_dim_l2 += self.mace_scalarizer.ps_dim + self.mace_scalarizer.frame_dim
             else:
@@ -1226,7 +1289,8 @@ class ChemFeaturePacker(nn.Module):
             rho_fr_d = self.rho_scalarizer.frame_dim if (self.use_rho and self.rho_scalarizer is not None) else 0
             rho_ed_d = self.rho_scalarizer.edge_dim if (self.use_rho and self.rho_scalarizer is not None) else 0
             if self.use_split_pareto:
-                aux_dim_l0 += feature_dims.aimnet_charge_dim + rho_l0_d + rho_ps_d
+                aux_dim_l0_even += feature_dims.aimnet_charge_dim + rho_l0_d
+                aux_dim_l0_odd += rho_ps_d
                 aux_dim_l1 += feature_dims.aimnet_aim + rho_fr_d + rho_ed_d
                 aux_dim_l2 += 4 + feature_dims.aimnet_aim + rho_l0_d + rho_fr_d
             else:
@@ -1238,17 +1302,21 @@ class ChemFeaturePacker(nn.Module):
         self.proj_l1 = _LevelBlock(dim_l1, d_level, dropout=dropout)
         self.proj_l2_local = _LevelBlock(dim_l2, d_level, dropout=dropout)
         if self.use_split_pareto:
-            # Pure-0o aux_l0 (mace_chiral) uses bias-free _OddResidualBlock so planar molecules emit exact 0.0!
-            if not self.use_electronic:
-                self.aux_proj_l0: Optional[nn.Module] = _OddResidualBlock(max(aux_dim_l0, 1), d_level, eps=1e-2)
-            else:
-                self.aux_proj_l0 = _LevelBlock(max(aux_dim_l0, 1), d_level, dropout=dropout)
+            # Strict parity separation on level_0: pure-0o pseudoscalars use bias-free _OddResidualBlock,
+            # while pure-0e AIMNet2 charges / rho_l0 use _LevelBlock (zero 0e/0o mixing!).
+            self.aux_proj_l0_odd: Optional[nn.Module] = (
+                _OddResidualBlock(aux_dim_l0_odd, d_level, eps=1e-2) if aux_dim_l0_odd > 0 else None
+            )
+            self.aux_proj_l0_even: Optional[nn.Module] = (
+                _LevelBlock(aux_dim_l0_even, d_level, dropout=dropout) if aux_dim_l0_even > 0 else None
+            )
             self.aux_proj_l1 = _LevelBlock(max(aux_dim_l1, 1), d_level, dropout=dropout)
             self.aux_proj_l2 = _LevelBlock(max(aux_dim_l2, 1), d_level, dropout=dropout)
             # Near-zero residual gates on per-atom chiral+electronic residuals -> preserves MACE RegioSQM!
             self.beta_aux_levels = nn.Parameter(torch.full((3,), 0.10))
         else:
-            self.aux_proj_l0 = None
+            self.aux_proj_l0_odd = None
+            self.aux_proj_l0_even = None
             self.aux_proj_l1 = None
             self.aux_proj_l2 = None
             self.beta_aux_levels = None
@@ -1295,12 +1363,12 @@ class ChemFeaturePacker(nn.Module):
         self.dim_ext_elec = dim_ext_elec
         self.dim_ext_unimol = dim_ext_unimol
         self.use_split_ext_pareto = self.use_pareto_fusion and (dim_ext_mace > 0) and (dim_ext_elec > 0)
-        self.use_split_unimol_pareto = (dim_ext_mace > 0) and (dim_ext_unimol > 0)
+        self.use_split_unimol_pareto = self.use_pareto_fusion and (dim_ext_mace > 0) and (dim_ext_unimol > 0)
 
         dim_ext_primary = (
-            dim_ext_mace
-            if (self.use_split_ext_pareto or self.use_split_unimol_pareto)
-            else (dim_ext_unimol + dim_ext_mace + dim_ext_elec)
+            (0 if self.use_split_unimol_pareto else dim_ext_unimol)
+            + dim_ext_mace
+            + (0 if self.use_split_ext_pareto else dim_ext_elec)
         )
         self.dim_ext_scalar = max(dim_ext_primary, 1)
 
@@ -1308,6 +1376,9 @@ class ChemFeaturePacker(nn.Module):
         dim_chiral_frame = 0
         if self.use_mace_chiral and self.mace_scalarizer is not None:
             dim_chiral_odd += self.mace_scalarizer.ps_dim
+            if self.use_electronic:
+                # 2 parity-odd local_dipole . e3 electrostatic chirality channels (sum + mean)
+                dim_chiral_odd += 2
             dim_chiral_frame += self.mace_scalarizer.frame_dim + self.mace_scalarizer.edge_dim
         if self.use_rho and self.rho_scalarizer is not None:
             dim_chiral_odd += self.rho_scalarizer.ps_dim
@@ -1316,6 +1387,8 @@ class ChemFeaturePacker(nn.Module):
         self.dim_chiral_frame = dim_chiral_frame
 
         if self.use_extensive_stream:
+            # v3: LayerNorm on EVERY 0e extensive stream so unnormalized MACE sums never drown Uni-Mol2 by 20-30x!
+            self.ext_single_norm = nn.LayerNorm(self.dim_ext_scalar)
             self.ext_single_lin = nn.Linear(self.dim_ext_scalar, d_level)
             self.ext_single_mlp = nn.Sequential(
                 nn.Linear(self.dim_ext_scalar, d_level),
@@ -1323,7 +1396,8 @@ class ChemFeaturePacker(nn.Module):
                 nn.Dropout(dropout),
                 nn.Linear(d_level, d_level),
             )
-            # Strictly odd, bias-free pair projector (bounded derivative <= 5.0 everywhere)
+            # Strictly odd, bias-free pair projector with _RMSNormOdd scale equalization
+            self.ext_pair_norm = _RMSNormOdd(self.dim_ext_scalar, eps=1e-2)
             self.ext_pair_lin = nn.Linear(self.dim_ext_scalar, d_level, bias=False)
             self.ext_pair_mlp = nn.Sequential(
                 nn.Linear(self.dim_ext_scalar, d_level, bias=False),
@@ -1331,6 +1405,7 @@ class ChemFeaturePacker(nn.Module):
                 nn.Linear(d_level, d_level, bias=False),
             )
             if self.use_split_ext_pareto:
+                self.ext_elec_single_norm: Optional[nn.Module] = nn.LayerNorm(dim_ext_elec)
                 self.ext_elec_single_lin = nn.Linear(dim_ext_elec, d_level)
                 self.ext_elec_single_mlp = nn.Sequential(
                     nn.Linear(dim_ext_elec, d_level),
@@ -1338,53 +1413,62 @@ class ChemFeaturePacker(nn.Module):
                     nn.Dropout(dropout),
                     nn.Linear(d_level, d_level),
                 )
+                self.ext_elec_pair_norm: Optional[nn.Module] = _RMSNormOdd(dim_ext_elec, eps=1e-2)
                 self.ext_elec_pair_lin = nn.Linear(dim_ext_elec, d_level, bias=False)
                 self.ext_elec_pair_mlp = nn.Sequential(
                     nn.Linear(dim_ext_elec, d_level, bias=False),
                     nn.Tanh(),
                     nn.Linear(d_level, d_level, bias=False),
                 )
-                self.eta_elec = nn.Parameter(torch.tensor(0.20))
+                self.eta_elec = nn.Parameter(torch.tensor(0.35))
             else:
+                self.ext_elec_single_norm = None
                 self.ext_elec_single_lin = None
                 self.ext_elec_single_mlp = None
+                self.ext_elec_pair_norm = None
                 self.ext_elec_pair_lin = None
                 self.ext_elec_pair_mlp = None
                 self.eta_elec = None
 
             if self.use_split_unimol_pareto:
-                # Dedicated LayerNorm-stabilized Uni-Mol2 3D drug-scaffold residual stream (strictly E(3) 0e)
+                # Dedicated LayerNorm-stabilized Uni-Mol2 3D pharmacophore stream with linear skip
+                # (matched RMS & expressivity to MACE ext_scalar!)
+                self.ext_unimol_single_norm: Optional[nn.Module] = nn.LayerNorm(dim_ext_unimol)
+                self.ext_unimol_single_lin: Optional[nn.Module] = nn.Linear(dim_ext_unimol, d_level)
                 self.ext_unimol_single = nn.Sequential(
-                    nn.LayerNorm(dim_ext_unimol),
                     nn.Linear(dim_ext_unimol, d_level),
                     nn.GELU(),
                     nn.Dropout(dropout),
                     nn.Linear(d_level, d_level),
                 )
+                self.ext_unimol_pair_norm: Optional[nn.Module] = _RMSNormOdd(dim_ext_unimol, eps=1e-2)
                 self.ext_unimol_pair = nn.Sequential(
                     nn.Linear(dim_ext_unimol, d_level, bias=False),
                     nn.Tanh(),
                     nn.Linear(d_level, d_level, bias=False),
                 )
-                self.eta_unimol = nn.Parameter(torch.tensor(0.50))
+                self.eta_unimol = nn.Parameter(torch.tensor(0.75))
             else:
+                self.ext_unimol_single_norm = None
+                self.ext_unimol_single_lin = None
                 self.ext_unimol_single = None
+                self.ext_unimol_pair_norm = None
                 self.ext_unimol_pair = None
                 self.eta_unimol = None
 
             if self.dim_chiral_odd > 0:
-                # Strictly odd parity-isolated 0o projector: f(-ps) == -f(ps) exactly!
+                # Strictly odd parity-isolated 0o projector with _RMSNormOdd: f(-ps) == -f(ps) exactly!
+                self.chiral_odd_norm: Optional[nn.Module] = _RMSNormOdd(self.dim_chiral_odd, eps=1e-2)
                 self.chiral_odd_lin = nn.Linear(self.dim_chiral_odd, d_level, bias=False)
                 self.chiral_odd_mlp = nn.Sequential(
                     nn.Linear(self.dim_chiral_odd, d_level, bias=False),
                     nn.Tanh(),
                     nn.Linear(d_level, d_level, bias=False),
                 )
-                self.eta_odd = nn.Parameter(torch.tensor(0.45 if self.use_pareto_fusion else 1.5))
-                # Enantiomer activity cliffs (fsmol_stereo_cliff) are strictly parity-odd (0o) pairs:
-                # initialize eta_odd_pair active (0.45) so mirror pairs carry nonzero signal from step 0!
-                self.eta_odd_pair = nn.Parameter(torch.tensor(0.45 if self.use_pareto_fusion else 1.5))
+                self.eta_odd = nn.Parameter(torch.tensor(0.60 if self.use_pareto_fusion else 1.5))
+                self.eta_odd_pair = nn.Parameter(torch.tensor(0.60 if self.use_pareto_fusion else 1.5))
             else:
+                self.chiral_odd_norm = None
                 self.chiral_odd_lin = None
                 self.chiral_odd_mlp = None
                 self.eta_odd = None
@@ -1398,9 +1482,18 @@ class ChemFeaturePacker(nn.Module):
                     nn.Dropout(dropout),
                     nn.Linear(d_level, d_level),
                 )
+                # Strictly odd pair projector for ch_fr_a - ch_fr_b (diastereomer axial/frame diffs!)
+                self.chiral_frame_pair_norm: Optional[nn.Module] = _RMSNormOdd(self.dim_chiral_frame, eps=1e-2)
+                self.chiral_frame_pair: Optional[nn.Module] = nn.Sequential(
+                    nn.Linear(self.dim_chiral_frame, d_level, bias=False),
+                    nn.Tanh(),
+                    nn.Linear(d_level, d_level, bias=False),
+                )
                 self.eta_ax = nn.Parameter(torch.tensor(0.45 if self.use_pareto_fusion else 1.5))
             else:
                 self.chiral_frame_proj = None
+                self.chiral_frame_pair_norm = None
+                self.chiral_frame_pair = None
                 self.eta_ax = None
 
             # Optional Boltzmann multi-conformer thermodynamic descriptor projector (only when enabled!)
@@ -1421,23 +1514,33 @@ class ChemFeaturePacker(nn.Module):
             self.ext_token_bias = nn.Parameter(torch.zeros(3, 1, d_level))
             nn.init.normal_(self.ext_token_bias, std=0.02)
         else:
+            self.ext_single_norm = None
             self.ext_single_lin = None
             self.ext_single_mlp = None
+            self.ext_pair_norm = None
             self.ext_pair_lin = None
             self.ext_pair_mlp = None
+            self.ext_elec_single_norm = None
             self.ext_elec_single_lin = None
             self.ext_elec_single_mlp = None
+            self.ext_elec_pair_norm = None
             self.ext_elec_pair_lin = None
             self.ext_elec_pair_mlp = None
             self.eta_elec = None
+            self.ext_unimol_single_norm = None
+            self.ext_unimol_single_lin = None
             self.ext_unimol_single = None
+            self.ext_unimol_pair_norm = None
             self.ext_unimol_pair = None
             self.eta_unimol = None
+            self.chiral_odd_norm = None
             self.chiral_odd_lin = None
             self.chiral_odd_mlp = None
             self.eta_odd = None
             self.eta_odd_pair = None
             self.chiral_frame_proj = None
+            self.chiral_frame_pair_norm = None
+            self.chiral_frame_pair = None
             self.eta_ax = None
             self.boltzmann_proj = None
             self.eta_boltz = None
@@ -1587,6 +1690,7 @@ class ChemFeaturePacker(nn.Module):
         )
         aim = torch.zeros((B, N_max, self.fdims.aimnet_aim), device=cpu) if self.use_electronic else None
         charges = torch.zeros((B, N_max, self.fdims.aimnet_charge_dim), device=cpu) if self.use_electronic else None
+        local_dipole = torch.zeros((B, N_max, 3), device=cpu) if self.use_electronic else None
         ext_aim = torch.zeros((B, self.fdims.aimnet_aim), device=cpu) if self.use_electronic else None
         ext_charges = torch.zeros((B, self.fdims.aimnet_charge_dim), device=cpu) if self.use_electronic else None
         force_norm = torch.zeros((B, N_max, 1), device=cpu)
@@ -1638,8 +1742,12 @@ class ChemFeaturePacker(nn.Module):
                     ua_t = _fit_last_dim(ua_raw.reshape(-1, ua_raw.shape[-1])[:n], self.fdims.unimol_atom)
                     unimol_atom[b, : ua_t.shape[0]] = torch.asinh(ua_t)
                     if ext_unimol_atom is not None:
-                        # Use mean pooling when fused with MACE (scale-invariant across 10..60 atom drugs)
-                        ext_unimol_atom[b] = ua_t.mean(dim=0) if self.use_split_unimol_pareto else ua_t.sum(dim=0)
+                        # Heavy-atom-only mean pooling (z > 1) so zero-padded H rows never dilute Uni-Mol2!
+                        hv_mask = z_pad[b, : ua_t.shape[0]] > 1
+                        if self.use_split_unimol_pareto:
+                            ext_unimol_atom[b] = ua_t[hv_mask].mean(dim=0) if hv_mask.any() else ua_t.mean(dim=0)
+                        else:
+                            ext_unimol_atom[b] = ua_t[hv_mask].sum(dim=0) if hv_mask.any() else ua_t.sum(dim=0)
                 um = _first_present(md, ("unimol_mol", "unimol2_cls", "unimol_cls_repr", "cls"))
                 if um is not None:
                     um_t = _fit_last_dim(_as_float_tensor(um, cpu).reshape(-1), self.fdims.unimol_mol)
@@ -1647,9 +1755,11 @@ class ChemFeaturePacker(nn.Module):
                     if ext_unimol_mol is not None:
                         ext_unimol_mol[b] = um_t
                 elif ua_t is not None:
-                    unimol_mol[b] = _fit_last_dim(unimol_atom[b, :n].mean(dim=0), self.fdims.unimol_mol)
+                    hv_mask = z_pad[b, : ua_t.shape[0]] > 1
+                    ua_pool = ua_t[hv_mask].mean(dim=0) if hv_mask.any() else ua_t.mean(dim=0)
+                    unimol_mol[b] = _fit_last_dim(torch.asinh(ua_pool), self.fdims.unimol_mol)
                     if ext_unimol_mol is not None:
-                        ext_unimol_mol[b] = _fit_last_dim(ua_t.mean(dim=0), self.fdims.unimol_mol)
+                        ext_unimol_mol[b] = _fit_last_dim(ua_pool, self.fdims.unimol_mol)
 
             if mace_l0 is not None and mace_l0_final is not None:
                 ml0 = _first_present(md, ("mace_l0", "h_l0", "mace_h_l0", "mace_scalars"))
@@ -1741,6 +1851,22 @@ class ChemFeaturePacker(nn.Module):
                     if ext_charges is not None:
                         ext_charges[b] = q_t.sum(dim=0)
 
+                if local_dipole is not None:
+                    ld_raw = _first_present(md, ("local_dipole", "aimnet_local_dipole"))
+                    if ld_raw is not None:
+                        ld_t = _as_float_tensor(ld_raw, cpu).reshape(-1, 3)[:n]
+                        if mirror_flip:
+                            ld_t = -ld_t  # 1o polar vector flips sign under P = -I
+                        local_dipole[b, : ld_t.shape[0]] = ld_t
+                    elif q_raw is not None and pos_raw is not None:
+                        # On-the-fly fallback for v2 AIMNet2 caches lacking `local_dipole`:
+                        # `pos_pad` ALREADY has `mirror_flip` applied -> do NOT double-negate!
+                        m_len = min(int(q_t.shape[0]), n)
+                        if m_len > 0:
+                            p_cur = pos_pad[b, :m_len]
+                            p_cen = p_cur - p_cur.mean(dim=0, keepdim=True)
+                            local_dipole[b, :m_len] = q_t[:m_len, :1] * p_cen
+
             # Global summary: dipole, force-gradient stats, log(N), optional energy
             fn_raw = _first_present(md, ("mace_forces_norm", "forces_norm"))
             f_raw = _first_present(md, ("mace_forces", "aimnet_forces", "forces"))
@@ -1821,6 +1947,8 @@ class ChemFeaturePacker(nn.Module):
                 aim = aim.to(device)
             if charges is not None:
                 charges = charges.to(device)
+            if local_dipole is not None:
+                local_dipole = local_dipole.to(device)
             if ext_aim is not None:
                 ext_aim = ext_aim.to(device)
             if ext_charges is not None:
@@ -1851,7 +1979,8 @@ class ChemFeaturePacker(nn.Module):
             force_norm,
             global_vec[:, 4:8].unsqueeze(1).expand(-1, N_max, -1),
         ]
-        aux_l0_parts: List[torch.Tensor] = []
+        aux_l0_odd_parts: List[torch.Tensor] = []
+        aux_l0_even_parts: List[torch.Tensor] = []
         aux_l1_parts: List[torch.Tensor] = []
         aux_l2_parts: List[torch.Tensor] = []
 
@@ -1867,25 +1996,27 @@ class ChemFeaturePacker(nn.Module):
             l2_parts.append(mace_l0_final)
 
         if mace_chiral_out is not None:
-            tgt_l0 = aux_l0_parts if self.use_split_pareto else l0_parts
+            tgt_l0_odd = aux_l0_odd_parts if self.use_split_pareto else l0_parts
             tgt_l1 = aux_l1_parts if self.use_split_pareto else l1_parts
             tgt_l2 = aux_l2_parts if self.use_split_pareto else l2_parts
-            tgt_l0.append(mace_chiral_out["pseudoscalars"])
+            tgt_l0_odd.append(mace_chiral_out["pseudoscalars"])
             tgt_l1.append(mace_chiral_out["frame_scalars"])
             tgt_l1.append(mace_chiral_out["edge_transitions"])
             tgt_l2.append(mace_chiral_out["pseudoscalars"])
             tgt_l2.append(mace_chiral_out["fused"])
 
         if self.use_electronic and aim is not None and charges is not None:
-            tgt_l0 = aux_l0_parts if self.use_split_pareto else l0_parts
+            tgt_l0_even = aux_l0_even_parts if self.use_split_pareto else l0_parts
+            tgt_l0_odd = aux_l0_odd_parts if self.use_split_pareto else l0_parts
             tgt_l1 = aux_l1_parts if self.use_split_pareto else l1_parts
             tgt_l2 = aux_l2_parts if self.use_split_pareto else l2_parts
             elec_global_l2 = torch.asinh(global_vec[:, 0:4]).unsqueeze(1).expand(-1, N_max, -1)
-            tgt_l0.append(charges)
+            tgt_l0_even.append(charges)
             tgt_l1.append(aim)
             tgt_l2.extend([elec_global_l2, aim])
             if self.use_rho and rho_l0 is not None and rho_chiral_out is not None:
-                tgt_l0.extend([rho_l0, rho_chiral_out["pseudoscalars"]])
+                tgt_l0_even.append(rho_l0)
+                tgt_l0_odd.append(rho_chiral_out["pseudoscalars"])
                 tgt_l1.extend([rho_chiral_out["frame_scalars"], rho_chiral_out["edge_transitions"]])
                 tgt_l2.extend([rho_l0, rho_chiral_out["fused"]])
 
@@ -1893,16 +2024,30 @@ class ChemFeaturePacker(nn.Module):
         level_1 = self.proj_l1(torch.cat(l1_parts, dim=-1), mask)
         l2_local = self.proj_l2_local(torch.cat(l2_parts, dim=-1), mask)
 
+        # Snapshot strictly parity-even (0e) atom states BEFORE adding chiral 0o / frame residuals
+        level_0_even = level_0
         if (
             self.use_split_pareto
-            and self.aux_proj_l0 is not None
+            and self.beta_aux_levels is not None
+            and aux_l0_even_parts
+            and self.aux_proj_l0_even is not None
+        ):
+            level_0_even = level_0_even + torch.tanh(self.beta_aux_levels[0]) * self.aux_proj_l0_even(
+                torch.cat(aux_l0_even_parts, dim=-1), mask
+            )
+            level_0 = level_0_even
+        level_1_even = level_1
+        l2_even_local = l2_local
+
+        if (
+            self.use_split_pareto
             and self.aux_proj_l1 is not None
             and self.aux_proj_l2 is not None
             and self.beta_aux_levels is not None
         ):
-            if aux_l0_parts:
-                level_0 = level_0 + torch.tanh(self.beta_aux_levels[0]) * self.aux_proj_l0(
-                    torch.cat(aux_l0_parts, dim=-1), mask
+            if aux_l0_odd_parts and self.aux_proj_l0_odd is not None:
+                level_0 = level_0 + torch.tanh(self.beta_aux_levels[0]) * self.aux_proj_l0_odd(
+                    torch.cat(aux_l0_odd_parts, dim=-1), mask
                 )
             if aux_l1_parts:
                 level_1 = level_1 + torch.tanh(self.beta_aux_levels[1]) * self.aux_proj_l1(
@@ -1917,6 +2062,19 @@ class ChemFeaturePacker(nn.Module):
         l2_mean = _masked_mean(l2_local, mask, dim=1).unsqueeze(1).expand(-1, N_max, -1)
         l2_max = _masked_max(l2_local, mask, dim=1).unsqueeze(1).expand(-1, N_max, -1)
         level_2 = self.proj_l2_fuse(torch.cat([l2_local, l2_mean, l2_max], dim=-1), mask)
+
+        # Pure 0e pooled atom states for strictly parity-even `global_even` (invariant under P = -I!)
+        l2_even_mean = _masked_mean(l2_even_local, mask, dim=1).unsqueeze(1).expand(-1, N_max, -1)
+        l2_even_max = _masked_max(l2_even_local, mask, dim=1).unsqueeze(1).expand(-1, N_max, -1)
+        level_2_even = self.proj_l2_fuse(torch.cat([l2_even_local, l2_even_mean, l2_even_max], dim=-1), mask)
+        pure_even_pool = torch.cat(
+            [
+                _masked_mean(level_0_even, mask, dim=1),
+                _masked_mean(level_1_even, mask, dim=1),
+                _masked_mean(level_2_even, mask, dim=1),
+            ],
+            dim=-1,
+        )
 
         # Assemble symmetry-factored Extensive Scalar (0e), Electronic Residual, Uni-Mol2 & Parity-Isolated Chiral sums
         ext_scalar_parts: List[torch.Tensor] = []
@@ -1943,6 +2101,16 @@ class ChemFeaturePacker(nn.Module):
 
         if mace_chiral_out is not None:
             chiral_odd_parts.append((mace_chiral_out["pseudoscalars"] * m_sum).sum(dim=1))
+            if self.use_electronic:
+                # Strictly parity-odd (0o) electrostatic chirality: local_dipole (1o) . e3 (1e)
+                e3_vec = mace_chiral_out.get("e3")
+                if local_dipole is not None and e3_vec is not None:
+                    dip_odd = (local_dipole * e3_vec).sum(dim=-1) * mask.to(dtype=level_0.dtype)  # (B, N)
+                    dip_sum = dip_odd.sum(dim=1, keepdim=True)
+                    dip_mean = dip_sum / mask.sum(dim=1, keepdim=True).to(dtype=level_0.dtype).clamp_min(1.0)
+                    chiral_odd_parts.append(torch.cat([dip_sum, dip_mean], dim=-1))
+                else:
+                    chiral_odd_parts.append(torch.zeros((B, 2), device=device, dtype=level_0.dtype))
             chiral_frame_parts.extend(
                 [
                     (mace_chiral_out["frame_scalars"] * m_sum).sum(dim=1),
@@ -1975,10 +2143,11 @@ class ChemFeaturePacker(nn.Module):
             ext_scalar,
             ext_elec,
             ext_unimol,
-            ext_chiral_odd,
+            ch_odd := ext_chiral_odd,
             ext_chiral_frame,
             boltz_desc,
             boltz_valid,
+            pure_even_pool,
         )
 
     @staticmethod
@@ -2035,6 +2204,31 @@ class ChemFeaturePacker(nn.Module):
                 global_summary=(
                     torch.zeros_like(packet.global_summary)
                     if packet.global_summary is not None
+                    else None
+                ),
+                global_even=(
+                    torch.zeros_like(packet.global_even)
+                    if packet.global_even is not None
+                    else None
+                ),
+                global_odd=(
+                    torch.zeros_like(packet.global_odd)
+                    if packet.global_odd is not None
+                    else None
+                ),
+                support_even=(
+                    torch.zeros_like(packet.support_even)
+                    if packet.support_even is not None
+                    else None
+                ),
+                support_odd=(
+                    torch.zeros_like(packet.support_odd)
+                    if packet.support_odd is not None
+                    else None
+                ),
+                has_support=(
+                    torch.zeros_like(packet.has_support)
+                    if packet.has_support is not None
                     else None
                 ),
                 has_chem=packet.has_chem,
@@ -2101,6 +2295,19 @@ class ChemFeaturePacker(nn.Module):
                     if packet.global_summary is not None
                     else None
                 ),
+                global_even=(
+                    _match_noise(packet.global_even)
+                    if packet.global_even is not None
+                    else None
+                ),
+                global_odd=(
+                    _match_noise(packet.global_odd)
+                    if packet.global_odd is not None
+                    else None
+                ),
+                support_even=packet.support_even,
+                support_odd=packet.support_odd,
+                has_support=packet.has_support,
                 has_chem=packet.has_chem,
                 mol_a_atom_states=(
                     _match_noise(packet.mol_a_atom_states, packet.mol_a_valid_mask)
@@ -2152,6 +2359,19 @@ class ChemFeaturePacker(nn.Module):
                     if packet.global_summary is not None
                     else None
                 ),
+                global_even=(
+                    packet.global_even[perm]
+                    if packet.global_even is not None
+                    else None
+                ),
+                global_odd=(
+                    packet.global_odd[perm]
+                    if packet.global_odd is not None
+                    else None
+                ),
+                support_even=packet.support_even,
+                support_odd=packet.support_odd,
+                has_support=packet.has_support,
                 has_chem=packet.has_chem,
                 # Keep original atom mask shape on pointer head so candidate indexing stays aligned;
                 # only replace features from permuted sample truncated/padded cleanly.
@@ -2293,8 +2513,8 @@ class ChemFeaturePacker(nn.Module):
                 (entries may be `None` for single-molecule samples in mixed batches).
             device: target torch device (defaults to packer parameter device).
             perturb_mode: `"none" | "shuffle" | "zero" | "random_gaussian"`.
-            mirror_flip: if True, applies z -> -z reflection to coordinates and l>=1 irreps
-                (used for chirality counterfactual negatives).
+            mirror_flip: if True, applies spatial inversion P = -I ((x,y,z) -> (-x,-y,-z))
+                to coordinates, local_dipole, and l=1 polar irreps (used for chirality counterfactuals).
             swap_pairs: if True, swaps (mol_A, mol_B) -> (mol_B, mol_A) on pair samples
                 (used for conformer-ranking counterfactual negatives).
         """
@@ -2346,6 +2566,8 @@ class ChemFeaturePacker(nn.Module):
                 diff_mask=zmask,
                 diff_levels=None,
                 global_summary=torch.zeros((B, self.d_level), device=device),
+                global_even=torch.zeros((B, self.d_level), device=device),
+                global_odd=torch.zeros((B, self.d_level), device=device),
                 has_chem=False,
                 mol_a_atom_states=ptr_pos,
                 mol_a_valid_mask=ptr_mask,
@@ -2381,6 +2603,7 @@ class ChemFeaturePacker(nn.Module):
             ch_fr_a,
             boltz_desc_a,
             boltz_valid_a,
+            pure_even_pool_a,
         ) = self._pack_single_side(mol_a_list, device=device, mirror_flip=mirror_flip)
         # Preserve clean per-atom representations for molecule A
         mol_a_atom_states = (a0 + a1 + a2) / 3.0
@@ -2393,7 +2616,7 @@ class ChemFeaturePacker(nn.Module):
         a1_s = (a1 + self.slot_a_embed[1]) * mask_a.to(dtype=a1.dtype).unsqueeze(-1)
         a2_s = (a2 + self.slot_a_embed[2]) * mask_a.to(dtype=a2.dtype).unsqueeze(-1)
 
-        def _encode_single_ext(
+        def _encode_single_ext_split(
             e_sc: torch.Tensor,
             e_el: Optional[torch.Tensor],
             e_um: Optional[torch.Tensor],
@@ -2401,50 +2624,68 @@ class ChemFeaturePacker(nn.Module):
             c_fr: Optional[torch.Tensor],
             b_desc: Optional[torch.Tensor],
             b_valid: Optional[torch.Tensor],
-        ) -> torch.Tensor:
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Returns `(ext_even (0e), ext_odd (0o), ext_ax (mixed frame))` with exact parity isolation."""
             assert self.ext_single_lin is not None and self.ext_single_mlp is not None
-            x_s = torch.asinh(e_sc)
-            tok = self.ext_single_lin(x_s) + self.ext_single_mlp(x_s)
+            x_s = self.ext_single_norm(torch.asinh(e_sc))
+            tok_even = self.ext_single_lin(x_s) + self.ext_single_mlp(x_s)
             if (
                 e_el is not None
+                and self.ext_elec_single_norm is not None
                 and self.ext_elec_single_lin is not None
                 and self.ext_elec_single_mlp is not None
                 and self.eta_elec is not None
             ):
-                x_e = torch.asinh(e_el)
-                tok = tok + torch.tanh(self.eta_elec) * (
+                x_e = self.ext_elec_single_norm(torch.asinh(e_el))
+                tok_even = tok_even + torch.tanh(self.eta_elec) * (
                     self.ext_elec_single_lin(x_e) + self.ext_elec_single_mlp(x_e)
                 )
             if (
                 e_um is not None
+                and self.ext_unimol_single_norm is not None
+                and self.ext_unimol_single_lin is not None
                 and self.ext_unimol_single is not None
                 and self.eta_unimol is not None
             ):
-                tok = tok + torch.tanh(self.eta_unimol) * self.ext_unimol_single(torch.asinh(e_um))
-            if c_odd is not None and self.chiral_odd_lin is not None and self.chiral_odd_mlp is not None:
-                # Strictly-odd smooth compression with globally bounded Lipschitz derivative <= 3.0:
-                # f(-c_odd) == -f(c_odd) exactly!
-                c_odd_n = torch.asinh(c_odd * 3.0)
-                odd_vec = self.chiral_odd_lin(c_odd_n) + self.chiral_odd_mlp(c_odd_n)
-                if self.eta_odd is not None:
-                    odd_vec = torch.tanh(self.eta_odd) * odd_vec
-                tok = tok + odd_vec
-            if c_fr is not None and self.chiral_frame_proj is not None:
-                ax_vec = self.chiral_frame_proj(c_fr)
-                if self.eta_ax is not None:
-                    ax_vec = torch.tanh(self.eta_ax) * ax_vec
-                tok = tok + ax_vec
+                x_u = self.ext_unimol_single_norm(torch.asinh(e_um))
+                tok_even = tok_even + torch.tanh(self.eta_unimol) * (
+                    self.ext_unimol_single_lin(x_u) + self.ext_unimol_single(x_u)
+                )
             if (
                 b_desc is not None
                 and b_valid is not None
                 and self.boltzmann_proj is not None
                 and self.eta_boltz is not None
             ):
-                b_vec = self.boltzmann_proj(b_desc) * b_valid.to(dtype=tok.dtype).unsqueeze(-1)
-                tok = tok + torch.tanh(self.eta_boltz) * b_vec
-            return tok
+                b_vec = self.boltzmann_proj(b_desc) * b_valid.to(dtype=tok_even.dtype).unsqueeze(-1)
+                tok_even = tok_even + torch.tanh(self.eta_boltz) * b_vec
+
+            tok_ax = torch.zeros_like(tok_even)
+            if c_fr is not None and self.chiral_frame_proj is not None:
+                ax_vec = self.chiral_frame_proj(c_fr)
+                if self.eta_ax is not None:
+                    ax_vec = torch.tanh(self.eta_ax) * ax_vec
+                tok_ax = ax_vec
+
+            tok_odd = torch.zeros_like(tok_even)
+            if (
+                c_odd is not None
+                and self.chiral_odd_norm is not None
+                and self.chiral_odd_lin is not None
+                and self.chiral_odd_mlp is not None
+            ):
+                # Strictly-odd RMS-normalized 0o stream: f(-c_odd) == -f(c_odd) identically!
+                c_odd_n = self.chiral_odd_norm(torch.asinh(c_odd * 3.0))
+                odd_vec = self.chiral_odd_lin(c_odd_n) + self.chiral_odd_mlp(c_odd_n)
+                if self.eta_odd is not None:
+                    odd_vec = torch.tanh(self.eta_odd) * odd_vec
+                tok_odd = odd_vec
+            return tok_even, tok_odd, tok_ax
 
         ext_tok_a: Optional[torch.Tensor] = None
+        ext_even_a: Optional[torch.Tensor] = None
+        ext_odd_a: Optional[torch.Tensor] = None
+        ext_ax_a: Optional[torch.Tensor] = None
         if (
             self.use_extensive_stream
             and self.ext_single_lin is not None
@@ -2452,9 +2693,10 @@ class ChemFeaturePacker(nn.Module):
             and self.ext_level_projs is not None
             and self.ext_token_bias is not None
         ):
-            ext_tok_a = _encode_single_ext(
+            ext_even_a, ext_odd_a, ext_ax_a = _encode_single_ext_split(
                 ext_scalar_a, ext_elec_a, ext_unimol_a, ch_odd_a, ch_fr_a, boltz_desc_a, boltz_valid_a
             )
+            ext_tok_a = ext_even_a + ext_odd_a + ext_ax_a
             # Append 1 dedicated Extensive+Chiral Global Token (with slot_a_embed) to each level
             a0_s = torch.cat(
                 [a0_s, (self.ext_level_projs[0](ext_tok_a) + self.ext_token_bias[0] + self.slot_a_embed[0].squeeze(1)).unsqueeze(1)], dim=1
@@ -2470,12 +2712,16 @@ class ChemFeaturePacker(nn.Module):
             mask_a_seq = mask_a
 
         if not has_any_pair:
-            g0 = _masked_mean(a0_s, mask_a_seq, dim=1)
-            g1 = _masked_mean(a1_s, mask_a_seq, dim=1)
-            g2 = _masked_mean(a2_s, mask_a_seq, dim=1)
-            global_summary = self.global_proj(torch.cat([g0, g1, g2], dim=-1))
-            if ext_tok_a is not None:
-                global_summary = global_summary + ext_tok_a
+            if self.use_split_pareto or (not self.use_mace_chiral and not self.use_rho):
+                g_base_even = self.global_proj(pure_even_pool_a)
+                global_even = (g_base_even + ext_even_a) if ext_even_a is not None else g_base_even
+            elif ext_even_a is not None:
+                # Strictly 0e fallback when chiral features entered primary l0/l1/l2 (e.g. --no-pareto-fusion / electronic_only)
+                global_even = ext_even_a
+            else:
+                global_even = self.global_proj(pure_even_pool_a)
+            global_odd = ext_odd_a if ext_odd_a is not None else torch.zeros_like(global_even)
+            global_summary = global_even + global_odd + (ext_ax_a if ext_ax_a is not None else 0.0)
             packet = ChemPacket(
                 level_0=a0_s,
                 level_1=a1_s,
@@ -2487,6 +2733,8 @@ class ChemFeaturePacker(nn.Module):
                 diff_mask=torch.zeros_like(mask_a_seq),
                 diff_levels=None,
                 global_summary=global_summary,
+                global_even=global_even,
+                global_odd=global_odd,
                 has_chem=True,
                 mol_a_atom_states=mol_a_atom_states,
                 mol_a_valid_mask=mask_a,
@@ -2512,12 +2760,14 @@ class ChemFeaturePacker(nn.Module):
             ch_fr_b,
             boltz_desc_b,
             boltz_valid_b,
+            _pure_even_pool_b,
         ) = self._pack_single_side(mol_b_list, device=device, mirror_flip=mirror_flip)
         b0_s = (b0 + self.slot_b_embed[0]) * mask_b.to(dtype=b0.dtype).unsqueeze(-1)
         b1_s = (b1 + self.slot_b_embed[1]) * mask_b.to(dtype=b1.dtype).unsqueeze(-1)
         b2_s = (b2 + self.slot_b_embed[2]) * mask_b.to(dtype=b2.dtype).unsqueeze(-1)
 
         ext_tok_pair: Optional[torch.Tensor] = None
+        ext_pair_odd: Optional[torch.Tensor] = None
         if (
             self.use_extensive_stream
             and self.ext_single_lin is not None
@@ -2528,12 +2778,10 @@ class ChemFeaturePacker(nn.Module):
             and self.ext_token_bias is not None
         ):
             is_pair_f = is_pair.to(dtype=a0.dtype).unsqueeze(-1)
-            ext_tok_b = (
-                _encode_single_ext(
-                    ext_scalar_b, ext_elec_b, ext_unimol_b, ch_odd_b, ch_fr_b, boltz_desc_b, boltz_valid_b
-                )
-                * is_pair_f
+            ext_even_b, ext_odd_b, ext_ax_b = _encode_single_ext_split(
+                ext_scalar_b, ext_elec_b, ext_unimol_b, ch_odd_b, ch_fr_b, boltz_desc_b, boltz_valid_b
             )
+            ext_tok_b = (ext_even_b + ext_odd_b + ext_ax_b) * is_pair_f
             b0_s = torch.cat(
                 [b0_s, ((self.ext_level_projs[0](ext_tok_b) + self.ext_token_bias[0] + self.slot_b_embed[0].squeeze(1)) * is_pair_f).unsqueeze(1)], dim=1
             )
@@ -2544,42 +2792,53 @@ class ChemFeaturePacker(nn.Module):
                 [b2_s, ((self.ext_level_projs[2](ext_tok_b) + self.ext_token_bias[2] + self.slot_b_embed[2].squeeze(1)) * is_pair_f).unsqueeze(1)], dim=1
             )
             mask_b_seq = torch.cat([mask_b, is_pair.unsqueeze(1)], dim=1)
-            # Exact pre-nonlinearity extensive difference (element baseline cancels algebraically,
+            # Exact pre-nonlinearity extensive difference (scale-equalized via _RMSNormOdd,
             # strictly pair-swap antisymmetric: ext_tok_pair(A, B) == -ext_tok_pair(B, A)!)
-            delta_ext = ext_scalar_a - ext_scalar_b
-            xd = torch.asinh(delta_ext * 5.0)
+            xd = self.ext_pair_norm(torch.asinh((ext_scalar_a - ext_scalar_b) * 5.0))
             ext_tok_pair = self.ext_pair_lin(xd) + self.ext_pair_mlp(xd)
             if (
                 ext_elec_a is not None
                 and ext_elec_b is not None
+                and self.ext_elec_pair_norm is not None
                 and self.ext_elec_pair_lin is not None
                 and self.ext_elec_pair_mlp is not None
                 and self.eta_elec is not None
             ):
-                xed = torch.asinh((ext_elec_a - ext_elec_b) * 5.0)
+                xed = self.ext_elec_pair_norm(torch.asinh((ext_elec_a - ext_elec_b) * 5.0))
                 ext_tok_pair = ext_tok_pair + torch.tanh(self.eta_elec) * (
                     self.ext_elec_pair_lin(xed) + self.ext_elec_pair_mlp(xed)
                 )
             if (
                 ext_unimol_a is not None
                 and ext_unimol_b is not None
+                and self.ext_unimol_pair_norm is not None
                 and self.ext_unimol_pair is not None
                 and self.eta_unimol is not None
             ):
                 # Strictly odd pair difference: 0.0 on exact mirror enantiomers, rich signal on diastereomers!
-                xud = torch.asinh((ext_unimol_a - ext_unimol_b) * 3.0)
+                xud = self.ext_unimol_pair_norm(torch.asinh((ext_unimol_a - ext_unimol_b) * 3.0))
                 ext_tok_pair = ext_tok_pair + torch.tanh(self.eta_unimol) * self.ext_unimol_pair(xud)
+            if (
+                ch_fr_a is not None
+                and ch_fr_b is not None
+                and self.chiral_frame_pair_norm is not None
+                and self.chiral_frame_pair is not None
+                and self.eta_ax is not None
+            ):
+                xfr = self.chiral_frame_pair_norm(torch.asinh((ch_fr_a - ch_fr_b) * 3.0))
+                ext_tok_pair = ext_tok_pair + torch.tanh(self.eta_ax) * self.chiral_frame_pair(xfr)
             if (
                 ch_odd_a is not None
                 and ch_odd_b is not None
+                and self.chiral_odd_norm is not None
                 and self.chiral_odd_lin is not None
                 and self.chiral_odd_mlp is not None
                 and self.eta_odd_pair is not None
             ):
-                # Separate zero-initialized gate eta_odd_pair so conformer pairs start strictly 0e!
-                d_odd = torch.asinh((ch_odd_a - ch_odd_b) * 3.0)
-                odd_pair = self.chiral_odd_lin(d_odd) + self.chiral_odd_mlp(d_odd)
-                ext_tok_pair = ext_tok_pair + torch.tanh(self.eta_odd_pair) * odd_pair
+                d_odd = self.chiral_odd_norm(torch.asinh((ch_odd_a - ch_odd_b) * 3.0))
+                odd_pair = torch.tanh(self.eta_odd_pair) * (self.chiral_odd_lin(d_odd) + self.chiral_odd_mlp(d_odd))
+                ext_pair_odd = odd_pair * is_pair_f
+                ext_tok_pair = ext_tok_pair + odd_pair
             ext_tok_pair = ext_tok_pair * is_pair_f
         else:
             mask_b_seq = mask_b
@@ -2622,20 +2881,26 @@ class ChemFeaturePacker(nn.Module):
         )
 
         # Global summary uses strictly odd global_pair_proj for pairs so global_summary(B, A) == -global_summary(A, B)
-        g_single = torch.cat(
-            [
-                _masked_mean(a0_s, mask_a_seq, dim=1),
-                _masked_mean(a1_s, mask_a_seq, dim=1),
-                _masked_mean(a2_s, mask_a_seq, dim=1),
-            ],
-            dim=-1,
-        )
         g_pair = torch.cat([diff_0, diff_1, diff_2], dim=-1)
-        g_single_out = self.global_proj(g_single)
         g_pair_out = self.global_pair_proj(g_pair)
-        global_summary = torch.where(is_pair.unsqueeze(-1), g_pair_out, g_single_out)
-        if ext_tok_a is not None and ext_tok_pair is not None:
-            global_summary = global_summary + torch.where(is_pair.unsqueeze(-1), ext_tok_pair, ext_tok_a)
+        if self.use_split_pareto or (not self.use_mace_chiral and not self.use_rho):
+            g_single_even_out = self.global_proj(pure_even_pool_a)
+            global_even_single = (g_single_even_out + ext_even_a) if ext_even_a is not None else g_single_even_out
+        elif ext_even_a is not None:
+            global_even_single = ext_even_a
+        else:
+            global_even_single = self.global_proj(pure_even_pool_a)
+        global_odd_single = ext_odd_a if ext_odd_a is not None else torch.zeros_like(global_even_single)
+        global_single_sum = global_even_single + global_odd_single + (ext_ax_a if ext_ax_a is not None else 0.0)
+        global_summary = torch.where(is_pair.unsqueeze(-1), g_pair_out, global_single_sum)
+        if ext_tok_pair is not None:
+            global_summary = torch.where(is_pair.unsqueeze(-1), g_pair_out + ext_tok_pair, global_summary)
+        global_even = torch.where(is_pair.unsqueeze(-1), global_summary, global_even_single)
+        global_odd = torch.where(
+            is_pair.unsqueeze(-1),
+            ext_pair_odd if ext_pair_odd is not None else torch.zeros_like(global_odd_single),
+            global_odd_single,
+        )
 
         packet = ChemPacket(
             level_0=lvl_0,
@@ -2648,6 +2913,8 @@ class ChemFeaturePacker(nn.Module):
             diff_mask=diff_mask_full,
             diff_levels=(diff_0, diff_1, diff_2),
             global_summary=global_summary,
+            global_even=global_even,
+            global_odd=global_odd,
             has_chem=True,
             mol_a_atom_states=mol_a_atom_states,
             mol_a_valid_mask=mask_a,
@@ -2659,6 +2926,85 @@ class ChemFeaturePacker(nn.Module):
             mol_a_fp2d=mol_a_fp2d,
         )
         return self.apply_perturbation(packet, perturb_mode=perturb_mode, generator=generator)
+
+    def encode_support_context(
+        self,
+        support_mols_list: Sequence[Sequence[Dict[str, Any]]],
+        support_labels_list: Sequence[Sequence[int]],
+        support_pacts_list: Sequence[Sequence[Optional[float]]],
+        *,
+        device: torch.device,
+        is_zeroed: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode k-shot in-assay 3D support molecules into signed `(support_even, support_odd, has_support)`.
+
+        NEVER applies `mirror_flip` (support ligands represent the fixed L-amino-acid binding pocket!).
+        Returns strict zeros when `is_zeroed=True`, `not has_chem`, or no support molecules exist.
+        """
+        B = len(support_mols_list)
+        sup_even = torch.zeros((B, self.d_level), device=device, dtype=torch.float32)
+        sup_odd = torch.zeros((B, self.d_level), device=device, dtype=torch.float32)
+        has_sup = torch.zeros((B,), device=device, dtype=torch.bool)
+        if is_zeroed or not self.has_chem or B == 0:
+            return sup_even, sup_odd, has_sup
+
+        flat_mols: List[Dict[str, Any]] = []
+        flat_owner: List[int] = []
+        flat_weights: List[float] = []
+        for b in range(B):
+            mols_b = support_mols_list[b] or []
+            lbls_b = support_labels_list[b] or []
+            pacts_b = support_pacts_list[b] or []
+            for j, md in enumerate(mols_b):
+                if md is None or not isinstance(md, dict):
+                    continue
+                # Skip empty cache-miss placeholders ({"mol_id": ...}) so missing supports never emit bias garbage!
+                if not any(
+                    k in md
+                    for k in ("z", "atomic_numbers", "pos", "coords", "mace_l0", "unimol_atom", "aim", "rho_l0")
+                ):
+                    continue
+                y_s = int(lbls_b[j]) if j < len(lbls_b) else 1
+                p_s = pacts_b[j] if j < len(pacts_b) else None
+                sgn = 1.0 if y_s == 1 else -1.0
+                if p_s is not None and math.isfinite(float(p_s)):
+                    # Strong actives (high pAct) AND strong inactives (low pAct) both receive higher weight!
+                    mag = 1.0 + 0.25 * max(-2.0, min(2.0, sgn * (float(p_s) - 6.5) / 1.5))
+                    w = sgn * max(0.3, mag)
+                else:
+                    w = sgn
+                flat_mols.append(md)
+                flat_owner.append(b)
+                flat_weights.append(w)
+
+        if not flat_mols:
+            return sup_even, sup_odd, has_sup
+
+        # Single batched fp32 pass over all support ligands in the micro-batch!
+        sup_pkt = self.forward(
+            mol_a_list=flat_mols,
+            mol_b_list=None,
+            device=device,
+            perturb_mode="none",
+            mirror_flip=False,
+            swap_pairs=False,
+        )
+        g_ev = sup_pkt.global_even if sup_pkt.global_even is not None else sup_pkt.global_summary
+        g_od = sup_pkt.global_odd if sup_pkt.global_odd is not None else torch.zeros_like(g_ev)
+        assert g_ev is not None and g_od is not None
+
+        w_t = torch.tensor(flat_weights, device=device, dtype=g_ev.dtype).unsqueeze(-1)
+        owner_t = torch.tensor(flat_owner, device=device, dtype=torch.long)
+        counts = torch.zeros((B, 1), device=device, dtype=g_ev.dtype)
+        counts.scatter_add_(0, owner_t.unsqueeze(-1), torch.ones((len(flat_mols), 1), device=device, dtype=g_ev.dtype))
+        sup_even = sup_even.to(dtype=g_ev.dtype).scatter_add(
+            0, owner_t.unsqueeze(-1).expand(-1, self.d_level), g_ev * w_t
+        ) / counts.clamp_min(1.0)
+        sup_odd = sup_odd.to(dtype=g_od.dtype).scatter_add(
+            0, owner_t.unsqueeze(-1).expand(-1, self.d_level), g_od * w_t
+        ) / counts.clamp_min(1.0)
+        has_sup = counts.squeeze(-1) > 0.5
+        return sup_even, sup_odd, has_sup
 
 
 # ---------------------------------------------------------------------------
@@ -3101,22 +3447,24 @@ class DeepStackGatedInjector(nn.Module):
         self.v_proj = nn.Linear(d_chem, d_attn, bias=False)
         self.o_proj = nn.Linear(d_attn, d_llm, bias=False)
 
-        # Gently open tanh gates (0.10 attn / 0.05 ffn) so DeepStack cross-attention injects
-        # 3D chemistry from step 1 without shocking pretrained LLM logits (still exact 0 when chem=0!).
-        self.gamma_attn = nn.Parameter(torch.full((1,), 0.10))
+        # Near-zero init (0.02 attn / 0.00 ffn) avoids step-0 logit shock on frozen Qwen4 layers,
+        # letting q/k/v/o_proj align to Qwen4's residual basis before gates open!
+        self.gamma_attn = nn.Parameter(torch.full((1,), 0.02))
         # Per-stream selective broadcast scales for Hyper-Connections (e.g. Qwen4 hc_count=4)
         self.hc_stream_scale = nn.Parameter(torch.ones(1, 1, 8, 1))
 
         if self.use_ffn:
             ffn_dim = max(int(d_attn * ffn_mult), 128)
             self.norm_ffn = nn.LayerNorm(d_llm)
+            # Inner dropout MUST be 0.0 so ffn(norm(h+delta)) - ffn(norm(h)) has exact zero-noise cancellation!
+            # Dropout is applied ONCE on the difference `ffn_delta` in forward().
             self.ffn = nn.Sequential(
                 nn.Linear(d_llm, ffn_dim, bias=False),
                 nn.GELU(),
-                nn.Dropout(dropout),
+                nn.Dropout(0.0),
                 nn.Linear(ffn_dim, d_llm, bias=False),
             )
-            self.gamma_ffn = nn.Parameter(torch.full((1,), 0.05))
+            self.gamma_ffn = nn.Parameter(torch.full((1,), 0.0))
         else:
             self.norm_ffn = None
             self.ffn = None
@@ -3127,6 +3475,7 @@ class DeepStackGatedInjector(nn.Module):
         hidden_states: torch.Tensor,
         chem_tokens: torch.Tensor,
         chem_mask: torch.Tensor,
+        chem_apply_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         orig_dtype = hidden_states.dtype
         orig_shape = hidden_states.shape
@@ -3169,6 +3518,8 @@ class DeepStackGatedInjector(nn.Module):
                 rep = B_h // B_c
                 chem_tokens = chem_tokens.repeat_interleave(rep, dim=0)
                 chem_mask = chem_mask.repeat_interleave(rep, dim=0)
+                if chem_apply_mask is not None and chem_apply_mask.shape[0] == B_c:
+                    chem_apply_mask = chem_apply_mask.repeat_interleave(rep, dim=0)
             else:
                 return hidden_states
 
@@ -3203,26 +3554,45 @@ class DeepStackGatedInjector(nn.Module):
         if empty_rows.any():
             attn_out = torch.where(empty_rows[:, None, None], torch.zeros_like(attn_out), attn_out)
 
-        delta_attn = torch.tanh(self.gamma_attn).to(dtype=work_dtype) * attn_out
+        # Scale chemical residual relative to local hidden-state RMS so tanh(gamma_attn) represents
+        # a true relative residual fraction across LLM depths (layers 7, 19, 31)!
+        h_rms = h_in.detach().float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(0.1, 50.0).to(dtype=work_dtype)
+        attn_rms = attn_out.detach().float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(1e-4, 50.0).to(dtype=work_dtype)
+        delta_attn = torch.tanh(self.gamma_attn).to(dtype=work_dtype) * (attn_out * (h_rms / attn_rms).clamp(0.2, 10.0))
         if self.use_ffn and self.ffn is not None and self.norm_ffn is not None and self.gamma_ffn is not None:
-            # Condition FFN strictly on cross-attended chemical residual `attn_out` (never raw text `h_in`),
-            # preventing text-only residual shortcuts under perturb_mode="zero" while keeping nonzero grad at step 0.
-            ffn_out = self.ffn(self.norm_ffn(attn_out)) * has_nonzero_chem
+            # True Flamingo text-x-chem difference FFN: ffn(norm(h + delta_attn)) - ffn(norm(h))
+            # Zero unpaired inner dropout -> exact 0.0 when delta_attn == 0, dropout applied ONCE on difference!
+            ffn_diff = self.ffn(self.norm_ffn(h_in + delta_attn)) - self.ffn(self.norm_ffn(h_in))
+            ffn_delta = F.dropout(ffn_diff, p=self.dropout, training=self.training) * has_nonzero_chem
             if empty_rows.any():
-                ffn_out = torch.where(empty_rows[:, None, None], torch.zeros_like(ffn_out), ffn_out)
-            delta_total = delta_attn + torch.tanh(self.gamma_ffn).to(dtype=work_dtype) * ffn_out
+                ffn_delta = torch.where(empty_rows[:, None, None], torch.zeros_like(ffn_delta), ffn_delta)
+            delta_total = delta_attn + torch.tanh(self.gamma_ffn).to(dtype=work_dtype) * ffn_delta
         else:
             delta_total = delta_attn
 
+        # Causal span mask: strictly 0.0 on Span 1 (Bioassay text) so h_assay is 100% molecule-free!
+        # During KV-cache decode steps (T == 1), generated tokens sit after Span 2 -> apply everywhere.
+        # If non-cached decode runs (T > L), pad True for newly generated tokens while keeping Span 1 masked!
+        if chem_apply_mask is not None and T >= chem_apply_mask.shape[1]:
+            if T == chem_apply_mask.shape[1]:
+                am = chem_apply_mask
+            else:
+                am = F.pad(chem_apply_mask, (0, T - chem_apply_mask.shape[1]), value=True)
+            apply_f = am.to(device=delta_total.device, dtype=delta_total.dtype).unsqueeze(-1)
+            delta_total = delta_total * apply_f
+
         if h_streams is not None:
-            # Stream-selective broadcast into Hyper-Connections (exact shape & zero tax at gamma=0)
+            # Stream-selective broadcast into Hyper-Connections scaled to each stream's actual RMS
+            # (fixes 3-40x attenuation caused by unit-RMS normalized h_query vs RMS~20 h_streams!)
             C = h_streams.shape[-2]
             if C <= self.hc_stream_scale.shape[2]:
                 s_scale = self.hc_stream_scale[:, :, :C, :].to(dtype=work_dtype, device=h_streams.device)
             else:
                 pad_s = torch.ones((1, 1, C - self.hc_stream_scale.shape[2], 1), dtype=work_dtype, device=h_streams.device)
                 s_scale = torch.cat([self.hc_stream_scale.to(dtype=work_dtype, device=h_streams.device), pad_s], dim=2)
-            out_streams = h_streams.to(dtype=work_dtype) + delta_total.unsqueeze(-2) * s_scale
+            stream_rms = h_streams.detach().float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(0.1, 50.0).to(dtype=work_dtype)
+            rms_ratio = (stream_rms / h_rms.unsqueeze(-2)).clamp(0.2, 50.0)
+            out_streams = h_streams.to(dtype=work_dtype) + delta_total.unsqueeze(-2) * rms_ratio * s_scale
             out = out_streams.reshape(orig_shape)
         else:
             out = h_in + delta_total
@@ -3268,17 +3638,22 @@ class _DeepStackInjectedLayer(nn.Module):
         if not active_levels:
             return outputs
 
+        apply_mask = getattr(bridge, "_active_apply_mask", None)
         if isinstance(outputs, tuple):
             hidden_states = outputs[0]
             for lvl in active_levels:
                 chem_tokens, chem_mask = ctx[lvl]
-                hidden_states = bridge.injectors[lvl](hidden_states, chem_tokens, chem_mask)
+                hidden_states = bridge.injectors[lvl](
+                    hidden_states, chem_tokens, chem_mask, chem_apply_mask=apply_mask
+                )
             return (hidden_states,) + outputs[1:]
 
         hidden_states = outputs
         for lvl in active_levels:
             chem_tokens, chem_mask = ctx[lvl]
-            hidden_states = bridge.injectors[lvl](hidden_states, chem_tokens, chem_mask)
+            hidden_states = bridge.injectors[lvl](
+                hidden_states, chem_tokens, chem_mask, chem_apply_mask=apply_mask
+            )
         return hidden_states
 
 
@@ -3332,6 +3707,11 @@ class ChemDeepStackBridge(BaseChemBridge):
         self.global_level_projs = nn.ModuleList(
             [nn.Linear(d_level, d_level, bias=False) for _ in range(3)]
         )
+        # Explicit K/V slot embeddings for pair cross-attention (mol A vs mol B vs diff token)
+        self.slot_a_kv = nn.Parameter(torch.randn(3, 1, 1, d_level) * 0.15)
+        self.slot_b_kv = nn.Parameter(torch.randn(3, 1, 1, d_level) * 0.15)
+        self.diff_kv = nn.Parameter(torch.randn(3, 1, 1, d_level) * 0.15)
+        self.support_level_proj = nn.Linear(d_level * 2, d_level, bias=False)
 
         # Lightweight Layer-0 prefix projector (combines the 3 resampled levels)
         self.layer0_proj = nn.Sequential(
@@ -3362,6 +3742,7 @@ class ChemDeepStackBridge(BaseChemBridge):
         self.injection_layers: List[int] = []
         self.injection_layer_types: List[str] = []
         self._active_context: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None
+        self._active_apply_mask: Optional[torch.Tensor] = None
         self._attached: bool = False
 
     @staticmethod
@@ -3519,12 +3900,16 @@ class ChemDeepStackBridge(BaseChemBridge):
         return list(self.injection_layers)
 
     def set_active_context(
-        self, injection_kv: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]]
+        self,
+        injection_kv: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]],
+        apply_mask: Optional[torch.Tensor] = None,
     ) -> None:
         self._active_context = injection_kv
+        self._active_apply_mask = apply_mask
 
     def clear_context(self) -> None:
         self._active_context = None
+        self._active_apply_mask = None
 
     def gate_stats(self) -> Dict[str, float]:
         names = ("early", "mid", "late")
@@ -3558,12 +3943,31 @@ class ChemDeepStackBridge(BaseChemBridge):
         level_tokens: List[torch.Tensor] = []
         injection_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
 
+        has_any_support = (
+            packet.has_support is not None
+            and packet.support_even is not None
+            and packet.support_odd is not None
+            and bool(packet.has_support.any().item())
+        )
         if has_any_pair:
             mask_a_tok = torch.ones((B, self.num_tokens), device=device, dtype=torch.bool)
             mask_b_tok = packet.is_pair.unsqueeze(1).expand(-1, self.num_tokens + 1)
             tok_mask = torch.cat([mask_a_tok, mask_b_tok], dim=1)  # (B, 2K + 1)
         else:
             tok_mask = torch.ones((B, self.num_tokens), device=device, dtype=torch.bool)  # (B, K)
+        # Keep Layer-0 prefix token count fixed (K or 2K+1) so RoPE positions on Span 2 NEVER shift
+        # between clean and is_zeroed=True controls; inject support context cleanly via DeepStack KV!
+        kv_mask = (
+            torch.cat([tok_mask, packet.has_support.unsqueeze(1)], dim=1)
+            if (has_any_support and packet.has_support is not None)
+            else tok_mask
+        )
+
+        sup_tok_shared: Optional[torch.Tensor] = None
+        if has_any_support and packet.support_even is not None and packet.support_odd is not None and packet.has_support is not None:
+            sup_tok_shared = self.support_level_proj(
+                torch.cat([packet.support_even, packet.support_odd], dim=-1)
+            ).unsqueeze(1) * packet.has_support.to(dtype=dtype)[:, None, None]
 
         for lvl_idx, lvl_feat in enumerate(levels):
             tok_a = self.resamplers_a[lvl_idx](lvl_feat, packet.mol_a_mask)  # (B, K, d_level)
@@ -3575,21 +3979,31 @@ class ChemDeepStackBridge(BaseChemBridge):
                     diff_t = self.diff_token_projs[lvl_idx](diff_in, diff_m)
                 else:
                     diff_t = torch.zeros((B, 1, self.d_level), device=device, dtype=tok_a.dtype)
-                tok_pair_slot = torch.cat([tok_b, diff_t], dim=1)  # (B, K + 1, d_level)
+                if packet.global_summary is not None:
+                    # Add pair global_summary strictly onto diff token 2K (never contaminating slot A!)
+                    g_proj = self.global_level_projs[lvl_idx](packet.global_summary)
+                    diff_t = diff_t + (g_proj * packet.is_pair.to(dtype=tok_a.dtype).unsqueeze(-1)).unsqueeze(1)
+                    single_mask = (~packet.is_pair).to(dtype=tok_a.dtype).unsqueeze(-1)
+                    tok_a = tok_a.clone()
+                    tok_a[:, 0, :] = tok_a[:, 0, :] + g_proj * single_mask
+                tok_a_kv = tok_a + self.slot_a_kv[lvl_idx] * packet.is_pair.to(dtype=tok_a.dtype)[:, None, None]
+                tok_b_kv = tok_b + self.slot_b_kv[lvl_idx]
+                diff_t_kv = diff_t + self.diff_kv[lvl_idx]
+                tok_pair_slot = torch.cat([tok_b_kv, diff_t_kv], dim=1)  # (B, K + 1, d_level)
                 tok_pair_slot = tok_pair_slot * packet.is_pair.to(dtype=tok_a.dtype)[:, None, None]
-                tok = torch.cat([tok_a, tok_pair_slot], dim=1)  # (B, 2K + 1, d_level)
+                tok = torch.cat([tok_a_kv, tok_pair_slot], dim=1)  # (B, 2K + 1, d_level)
             else:
                 tok = tok_a
-            if packet.global_summary is not None:
-                # Direct un-averaged residual slot for global extensive+chiral summary on token 0
-                tok = tok.clone()
-                tok[:, 0, :] = tok[:, 0, :] + self.global_level_projs[lvl_idx](packet.global_summary)
+                if packet.global_summary is not None:
+                    tok = tok.clone()
+                    tok[:, 0, :] = tok[:, 0, :] + self.global_level_projs[lvl_idx](packet.global_summary)
             if packet.is_zeroed:
-                # Fix OOD bias bug: strictly zero post-resampler tokens so DeepStackGatedInjector's
-                # `has_nonzero_chem` evaluates to 0.0 and injects zero DC offset on normed-emb backbones!
                 tok = torch.zeros_like(tok)
             level_tokens.append(tok)
-            injection_kv[lvl_idx] = (tok, tok_mask)
+            tok_kv = torch.cat([tok, sup_tok_shared.to(dtype=tok.dtype)], dim=1) if sup_tok_shared is not None else tok
+            if packet.is_zeroed:
+                tok_kv = torch.zeros_like(tok_kv)
+            injection_kv[lvl_idx] = (tok_kv, kv_mask)
 
         # Lightweight Layer-0 prefix embeds from fused 3-level soft tokens
         if packet.is_zeroed:
@@ -3814,7 +4228,7 @@ class TaskReadoutHeads(nn.Module):
                 nn.Linear(mid, out_dim),
             )
 
-        # 1. FS-Mol Zero-Shot Assay Activity (binary logit + bilinear LLM-assay x 3D-chem matcher + pAct)
+        # 1. FS-Mol Zero-Shot Assay Activity: strictly molecule-free h_assay x pure-0e 3D chem bilinear + multimodal residual
         self.fsmol_cls = _mlp(1)
         self.fsmol_reg = _mlp(1)
         self.fsmol_llm_proj = nn.Sequential(
@@ -3827,66 +4241,114 @@ class TaskReadoutHeads(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(d_atom, d_atom),
         )
-        self.fsmol_bilinear_scale = nn.Parameter(torch.tensor(math.log(6.0), dtype=torch.float32))
+        # Mild initial temperature (2.0, not 6.0) at 1x LR prevents premature logit saturation!
+        self.fsmol_bilinear_scale = nn.Parameter(torch.tensor(math.log(2.0), dtype=torch.float32))
 
-        # 2. FS-Mol Stereoisomer & Enantiomer Activity Cliffs (pairwise eutomer A vs B + strictly odd bilinear matcher)
+        # 2. FS-Mol Stereoisomer & Enantiomer Activity Cliffs:
+        #    Context = [LN_noaffine(h_assay), c_support_even, c_support_odd] (bias-free -> prevents assay-blind constant collapse!)
+        #    Pair = strictly odd cliff_chem_odd(global_pair) -> exact 100% swap antisymmetry on BOTH logits AND delta_pact!
         self.stereo_cliff_cls = _mlp(1)
-        self.stereo_cliff_reg = _mlp(1)
+        self.cliff_assay_norm = nn.LayerNorm(d_hidden, elementwise_affine=False)
+        # Normalize support_even (0e) and support_odd (0o) SEPARATELY so support_even never crushes
+        # pocket chirality or leaks a non-zero mean shift into support_odd!
+        self.cliff_sup_even_norm = nn.LayerNorm(d_atom, elementwise_affine=False)
+        self.cliff_sup_odd_norm = _RMSNormOdd(d_atom, eps=1e-2)
         self.cliff_llm_proj = nn.Sequential(
-            nn.LayerNorm(d_hidden),
             nn.Dropout(dropout),
-            nn.Linear(d_hidden, d_atom),
+            nn.Linear(d_hidden + d_atom * 2, d_atom, bias=False),
+        )
+        self.cliff_reg_ctx_proj = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(d_hidden + d_atom * 2, d_atom, bias=False),
         )
         # Strictly odd: f(-chem) == -f(chem) and f(0) == 0 -> exact structural pair-swap antisymmetry!
         self.cliff_chem_odd = _OddResidualBlock(d_atom, d_atom, eps=1e-2)
-        self.cliff_bilinear_scale = nn.Parameter(torch.tensor(math.log(6.0), dtype=torch.float32))
+        self.cliff_bilinear_scale = nn.Parameter(torch.tensor(math.log(1.5), dtype=torch.float32))
+        self.cliff_reg_scale = nn.Parameter(torch.tensor(math.log(1.5), dtype=torch.float32))
 
-        # 3. ChiDeK Real Experimental Optical Rotation at 589 nm (+ vs -)
+        # 3. ChiDeK 589.3 nm Optical Rotation (+ vs -): LLM <answer>-register head + task-isolated odd residual!
         self.chidek_cls = _mlp(1)
+        self.chidek_odd_block = _OddResidualBlock(d_atom, d_atom, eps=1e-2)
+        self.chidek_odd_out = nn.Linear(d_atom, 1, bias=False)
 
     def predict_benchmark(
         self,
         benchmark: str,
         h: torch.Tensor,
         *,
+        h_assay: Optional[torch.Tensor] = None,
         chem_pooled: Optional[torch.Tensor] = None,
+        chem_even: Optional[torch.Tensor] = None,
+        chem_odd: Optional[torch.Tensor] = None,
+        support_even: Optional[torch.Tensor] = None,
+        support_odd: Optional[torch.Tensor] = None,
         is_zeroed: bool = False,
     ) -> Dict[str, torch.Tensor]:
         bm = canonical_benchmark(benchmark)
         work_dtype = self.fsmol_cls[0].weight.dtype
         h_in = h.to(dtype=work_dtype)
+        h_as = (h_assay if h_assay is not None else h).to(dtype=work_dtype)
 
         if bm == "fsmol_zeroshot":
             logits = self.fsmol_cls(h_in).squeeze(-1).float()
-            if chem_pooled is not None and not is_zeroed:
-                c_in = chem_pooled.to(dtype=work_dtype)
+            c_src = chem_even if chem_even is not None else chem_pooled
+            zl = F.normalize(self.fsmol_llm_proj(h_as).float(), dim=-1)
+            zc: Optional[torch.Tensor] = None
+            scale = self.fsmol_bilinear_scale.float().exp().clamp(0.5, 15.0)
+            if c_src is not None and not is_zeroed:
+                c_in = c_src.to(dtype=work_dtype)
                 has_c = (c_in.detach().float().abs().amax(dim=-1) > 0.0).float()
-                zl = F.normalize(self.fsmol_llm_proj(h_in).float(), dim=-1)
                 zc = F.normalize(self.fsmol_chem_proj(c_in).float(), dim=-1)
-                scale = self.fsmol_bilinear_scale.float().exp().clamp(0.5, 25.0)
                 logits = logits + scale * (zl * zc).sum(dim=-1) * has_c
             return {
                 "logits": logits,
                 "pact": self.fsmol_reg(h_in).squeeze(-1).float(),
+                "z_assay": zl,
+                "z_chem": zc,
+                "bilinear_scale": scale,
             }
         if bm == "fsmol_stereo_cliff":
-            logits = self.stereo_cliff_cls(h_in).squeeze(-1).float()
+            # Keep LLM residual light (0.25x) so exact swap antisymmetry dominates cleanly
+            logits = 0.25 * self.stereo_cliff_cls(h_in).squeeze(-1).float()
+            delta_pact = torch.zeros_like(logits)
             if chem_pooled is not None and not is_zeroed:
                 c_in = chem_pooled.to(dtype=work_dtype)
                 has_c = (c_in.detach().float().abs().amax(dim=-1) > 0.0).float()
-                zl = F.normalize(self.cliff_llm_proj(h_in).float(), dim=-1)
-                c_mask = torch.ones((c_in.shape[0], 1), device=c_in.device, dtype=torch.bool)
+                B_sub = h_as.shape[0]
+                if support_even is not None and support_odd is not None:
+                    se_in = support_even.to(dtype=work_dtype)
+                    so_in = support_odd.to(dtype=work_dtype)
+                    has_se = (se_in.detach().float().abs().amax(dim=-1, keepdim=True) > 0.0).to(dtype=work_dtype)
+                    has_so = (so_in.detach().float().abs().amax(dim=-1, keepdim=True) > 0.0).to(dtype=work_dtype)
+                    se_normed = self.cliff_sup_even_norm(se_in) * has_se
+                    so_normed = self.cliff_sup_odd_norm(so_in) * has_so
+                    sup_normed = torch.cat([se_normed, so_normed], dim=-1)
+                else:
+                    sup_normed = torch.zeros((B_sub, self.d_atom * 2), device=h_as.device, dtype=work_dtype)
+                ctx_in = torch.cat([self.cliff_assay_norm(h_as), sup_normed], dim=-1)
+                zl = F.normalize(self.cliff_llm_proj(ctx_in).float(), dim=-1)
+                zl_reg = F.normalize(self.cliff_reg_ctx_proj(ctx_in).float(), dim=-1)
+                c_mask = torch.ones((B_sub, 1), device=c_in.device, dtype=torch.bool)
                 zc_raw = self.cliff_chem_odd(c_in.unsqueeze(1), c_mask).squeeze(1).float()
-                # Strictly odd unit norm (preserves zc(-x) == -zc(x) identically!)
+                # Strictly odd unit norm: preserves zc(-x) == -zc(x) identically!
                 zc = zc_raw / torch.sqrt(zc_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-4)
-                scale = self.cliff_bilinear_scale.float().exp().clamp(0.5, 25.0)
+                scale = self.cliff_bilinear_scale.float().exp().clamp(0.5, 8.0)
+                reg_scale = self.cliff_reg_scale.float().exp().clamp(0.25, 6.0)
                 logits = logits + scale * (zl * zc).sum(dim=-1) * has_c
+                delta_pact = reg_scale * (zl_reg * zc).sum(dim=-1) * has_c
             return {
                 "logits": logits,
-                "delta_pact": self.stereo_cliff_reg(h_in).squeeze(-1).float(),
+                "delta_pact": delta_pact,
             }
         if bm == "chidek_optical":
-            return {"logits": self.chidek_cls(h_in).squeeze(-1).float()}
+            logits = self.chidek_cls(h_in).squeeze(-1).float()
+            if chem_odd is not None and not is_zeroed:
+                co = chem_odd.to(dtype=work_dtype)
+                has_o = (co.detach().float().abs().amax(dim=-1) > 0.0).float()
+                c_mask = torch.ones((co.shape[0], 1), device=co.device, dtype=torch.bool)
+                odd_h = self.chidek_odd_block(co.unsqueeze(1), c_mask).squeeze(1)
+                logits = logits + self.chidek_odd_out(odd_h).squeeze(-1).float() * has_o
+            return {"logits": logits}
         if bm == "pharm_instruct":
             return {}
         raise ValueError(f"Unsupported benchmark {benchmark!r}")
@@ -4297,6 +4759,19 @@ class QuantumVisionLLM(nn.Module):
             d_atom=cfg.d_level,
             dropout=cfg.dropout,
         )
+        # Optional ESM-2 target protein sequence projector fused strictly onto molecule-free h_assay (Tier B1)
+        if cfg.feature_dims.has_target_esm2 and cfg.feature_dims.target_esm2_dim > 0:
+            self.target_esm2_proj: Optional[nn.Module] = nn.Sequential(
+                nn.LayerNorm(cfg.feature_dims.target_esm2_dim),
+                nn.Dropout(cfg.dropout),
+                nn.Linear(cfg.feature_dims.target_esm2_dim, self.d_hidden),
+                nn.GELU(),
+                nn.LayerNorm(self.d_hidden),
+            )
+            self.eta_esm2: Optional[nn.Parameter] = nn.Parameter(torch.tensor(0.25))
+        else:
+            self.target_esm2_proj = None
+            self.eta_esm2 = None
         self.uncertainty_loss: Optional[MultiTaskUncertaintyLoss] = (
             MultiTaskUncertaintyLoss() if cfg.use_uncertainty_weighting else None
         )
@@ -4781,6 +5256,10 @@ class QuantumVisionLLM(nn.Module):
             if self.probe is not None:
                 self.probe.to(*args, **kwargs)
             self.heads.to(*args, **kwargs)
+            if self.target_esm2_proj is not None:
+                self.target_esm2_proj.to(*args, **kwargs)
+            if self.eta_esm2 is not None:
+                self.eta_esm2.data = self.eta_esm2.data.to(*args, **kwargs)
             if self.uncertainty_loss is not None:
                 self.uncertainty_loss.to(*args, **kwargs)
             return self
@@ -4813,19 +5292,33 @@ class QuantumVisionLLM(nn.Module):
         return super().to(*args, **kwargs)
 
     def _get_ple_pad_token_id(self) -> int:
-        """Return safe EOS token ID for PLE prefix/pad slots (never 0 if EOS is configured)."""
+        """Return a neutral non-terminating token ID (space `' '`, NEVER `eos_token_id`!)
+        for Qwen4 PLE chemical prefix & padding slots so `ple.conv1d` never bleeds `<EOS>`
+        across the chemical-prefix boundary into prompt text."""
         text_cfg = self._get_text_config()
-        eos = getattr(text_cfg, "eos_token_id", None) if text_cfg is not None else None
-        if isinstance(eos, (list, tuple)):
-            eos = eos[0] if len(eos) > 0 else None
-        if eos is not None:
-            return int(eos)
-        tok_eos = getattr(self.tokenizer, "eos_token_id", None) if self.tokenizer is not None else None
-        if isinstance(tok_eos, (list, tuple)):
-            tok_eos = tok_eos[0] if len(tok_eos) > 0 else None
-        if tok_eos is not None:
-            return int(tok_eos)
-        return 0
+        eos_set: set[int] = set()
+        for src in (
+            getattr(text_cfg, "eos_token_id", None) if text_cfg is not None else None,
+            getattr(self.tokenizer, "eos_token_id", None) if self.tokenizer is not None else None,
+        ):
+            if isinstance(src, (list, tuple)):
+                eos_set.update(int(x) for x in src if x is not None)
+            elif src is not None:
+                eos_set.add(int(src))
+        if self.tokenizer is not None:
+            for probe_str in (" ", ".", ","):
+                try:
+                    ids = self.tokenizer.encode(probe_str, add_special_tokens=False)
+                    if ids and int(ids[0]) not in eos_set:
+                        return int(ids[0])
+                except Exception:
+                    pass
+            tok_pad = getattr(self.tokenizer, "pad_token_id", None)
+            if isinstance(tok_pad, (list, tuple)):
+                tok_pad = tok_pad[0] if tok_pad else None
+            if tok_pad is not None and int(tok_pad) not in eos_set:
+                return int(tok_pad)
+        return 1 if 1 not in eos_set else 0
 
     @staticmethod
     def _infer_llm_hidden_size(llm_model: nn.Module) -> int:
@@ -4920,7 +5413,7 @@ class QuantumVisionLLM(nn.Module):
                 bridge_params += n
             elif name.startswith("packer."):
                 packer_params += n
-            elif name.startswith("heads.") or name.startswith("uncertainty_loss."):
+            elif name.startswith("heads.") or name.startswith("uncertainty_loss.") or name.startswith("target_esm2_proj.") or name == "eta_esm2":
                 head_params += n
             elif name.startswith("probe."):
                 probe_params += n
@@ -4961,49 +5454,208 @@ class QuantumVisionLLM(nn.Module):
 
     def _run_llm_forward(
         self,
-        input_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
-        prompt_last_idx: torch.Tensor,
-        labels: Optional[torch.Tensor],
+        batch: Dict[str, Any],
         bridge_out: BridgeOutput,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Run `Qwen3-4B` with prepended prefix tokens & DeepStack context.
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Run frontier LLM with causal span-split layout:
+            `[Span 1: Bioassay text (L1)] -> [Chem Prefix (K)] -> [Span 2: Support/SMILES/Q + Answer:<answer> (L2)] -> [Target (Lt)]`
+
+        `Chem-DeepStack` is strictly masked OFF (`chem_apply_mask = False`) on Span 1, guaranteeing
+        that `h_assay` (gathered at `L1 - 1`) is **100% mathematically invariant to the molecule**!
+        `h_joint` is gathered at the end of Span 2 (`L1 + K + L2 - 1`, right on `<answer>`).
+        Seamlessly falls back to legacy `[Prefix, input_ids]` when `span1_ids` is absent.
 
         Returns:
-          - `h_prompt_last`: `(B, d_llm)` hidden state at the last prompt token
-          - `lm_loss_per_sample`: optional `(B,)` mean token CE loss on `target_text`
+          - `h_joint`: `(B, d_llm)` multimodal hidden state at the final prompt/register token
+          - `h_assay`: `(B, d_llm)` 100% molecule-free assay hidden state (falls back to `h_joint` if L1==0)
+          - `lm_loss_per_sample`: optional `(B,)` answer-weighted token CE loss
           - `lm_loss`: optional scalar mean CE loss
         """
         assert self.llm is not None and self.bridge is not None
-        B = input_ids.shape[0]
-        device = input_ids.device
-
+        device = next(self.heads.parameters()).device
         embed_layer = self.llm.get_input_embeddings()
-        text_embeds = embed_layer(input_ids)
-        emb_dtype = text_embeds.dtype
+        ple_neutral_id = self._get_ple_pad_token_id()
 
-        K = bridge_out.prefix_embeds.shape[1]
-        if K > 0 and bridge_out.has_chem:
-            prefix_embeds = bridge_out.prefix_embeds.to(dtype=emb_dtype)
-            full_embeds = torch.cat([prefix_embeds, text_embeds], dim=1)
-            full_mask = torch.cat([bridge_out.prefix_mask.to(dtype=attention_mask.dtype), attention_mask], dim=1)
-            if labels is not None:
-                prefix_ignore = torch.full((B, K), -100, device=device, dtype=labels.dtype)
-                full_labels = torch.cat([prefix_ignore, labels], dim=1)
-            else:
-                full_labels = None
+        has_spans = (
+            batch.get("span1_ids") is not None
+            and batch.get("span2_ids") is not None
+            and batch.get("span1_lens") is not None
+            and batch.get("span2_lens") is not None
+        )
+        has_pref = bridge_out.has_chem and bridge_out.prefix_embeds.shape[1] > 0
+
+        if has_spans:
+            s1_ids_all = batch["span1_ids"].to(device)
+            s2_ids_all = batch["span2_ids"].to(device)
+            s1_lens = batch["span1_lens"].to(device)
+            s2_lens = batch["span2_lens"].to(device)
+            tgt_ids_all = batch.get("target_span_ids")
+            tgt_lens = batch.get("target_span_lens")
+            tgt_weights_all = batch.get("target_span_weights")
+            if tgt_ids_all is not None:
+                tgt_ids_all = tgt_ids_all.to(device)
+            if tgt_lens is not None:
+                tgt_lens = tgt_lens.to(device)
+            if tgt_weights_all is not None:
+                tgt_weights_all = tgt_weights_all.to(device)
+
+            B = s1_ids_all.shape[0]
+            s1_emb_all = embed_layer(s1_ids_all)
+            s2_emb_all = embed_layer(s2_ids_all)
+            emb_dtype = s2_emb_all.dtype
+            d_llm = s2_emb_all.shape[-1]
+            tgt_emb_all = embed_layer(tgt_ids_all) if (tgt_ids_all is not None and tgt_ids_all.shape[1] > 0) else None
+            pref_emb_all = bridge_out.prefix_embeds.to(dtype=emb_dtype) if has_pref else None
+            pref_mask_all = bridge_out.prefix_mask.bool() if has_pref else None
+
+            row_embs: List[torch.Tensor] = []
+            row_ples: List[torch.Tensor] = []
+            row_lbls: List[torch.Tensor] = []
+            row_lwts: List[torch.Tensor] = []
+            row_apply: List[torch.Tensor] = []
+            assay_pos: List[int] = []
+            joint_pos: List[int] = []
+            has_assay_span: List[bool] = []
+            row_lens: List[int] = []
+
+            for b in range(B):
+                parts_e: List[torch.Tensor] = []
+                parts_p: List[torch.Tensor] = []
+                parts_l: List[torch.Tensor] = []
+                parts_w: List[torch.Tensor] = []
+                parts_a: List[torch.Tensor] = []
+
+                l1 = int(s1_lens[b].item())
+                if l1 > 0:
+                    parts_e.append(s1_emb_all[b, :l1])
+                    parts_p.append(s1_ids_all[b, :l1])
+                    parts_l.append(torch.full((l1,), -100, device=device, dtype=torch.long))
+                    parts_w.append(torch.zeros((l1,), device=device, dtype=torch.float32))
+                    # CRITICAL: DeepStack strictly OFF on Span 1 (Bioassay)!
+                    parts_a.append(torch.zeros((l1,), device=device, dtype=torch.bool))
+
+                k_b = 0
+                if pref_emb_all is not None and pref_mask_all is not None:
+                    pm_b = pref_mask_all[b]
+                    if pm_b.any():
+                        pe_b = pref_emb_all[b][pm_b]
+                        k_b = int(pe_b.shape[0])
+                        parts_e.append(pe_b)
+                        parts_p.append(torch.full((k_b,), ple_neutral_id, device=device, dtype=torch.long))
+                        parts_l.append(torch.full((k_b,), -100, device=device, dtype=torch.long))
+                        parts_w.append(torch.zeros((k_b,), device=device, dtype=torch.float32))
+                        parts_a.append(torch.ones((k_b,), device=device, dtype=torch.bool))
+
+                l2 = int(s2_lens[b].item())
+                if l2 > 0:
+                    parts_e.append(s2_emb_all[b, :l2])
+                    parts_p.append(s2_ids_all[b, :l2])
+                    parts_l.append(torch.full((l2,), -100, device=device, dtype=torch.long))
+                    parts_w.append(torch.zeros((l2,), device=device, dtype=torch.float32))
+                    parts_a.append(torch.ones((l2,), device=device, dtype=torch.bool))
+                elif l1 == 0 and k_b == 0:
+                    parts_e.append(s2_emb_all[b, :1])
+                    parts_p.append(s2_ids_all[b, :1])
+                    parts_l.append(torch.full((1,), -100, device=device, dtype=torch.long))
+                    parts_w.append(torch.zeros((1,), device=device, dtype=torch.float32))
+                    parts_a.append(torch.ones((1,), device=device, dtype=torch.bool))
+                    l2 = 1
+
+                lt = int(tgt_lens[b].item()) if (tgt_lens is not None and tgt_emb_all is not None) else 0
+                if lt > 0 and tgt_emb_all is not None and tgt_ids_all is not None:
+                    parts_e.append(tgt_emb_all[b, :lt])
+                    parts_p.append(tgt_ids_all[b, :lt])
+                    parts_l.append(tgt_ids_all[b, :lt])
+                    if tgt_weights_all is not None:
+                        parts_w.append(tgt_weights_all[b, :lt].float())
+                    else:
+                        parts_w.append(torch.ones((lt,), device=device, dtype=torch.float32))
+                    parts_a.append(torch.ones((lt,), device=device, dtype=torch.bool))
+
+                re_b = torch.cat(parts_e, dim=0)
+                row_embs.append(re_b)
+                row_ples.append(torch.cat(parts_p, dim=0))
+                row_lbls.append(torch.cat(parts_l, dim=0))
+                row_lwts.append(torch.cat(parts_w, dim=0))
+                row_apply.append(torch.cat(parts_a, dim=0))
+                row_lens.append(int(re_b.shape[0]))
+                j_pos = max(l1 + k_b + l2 - 1, 0)
+                joint_pos.append(j_pos)
+                if l1 > 0:
+                    assay_pos.append(l1 - 1)
+                    has_assay_span.append(True)
+                else:
+                    assay_pos.append(j_pos)
+                    has_assay_span.append(False)
+
+            max_total = max(max(row_lens), 1)
+            full_embeds = torch.zeros((B, max_total, d_llm), device=device, dtype=emb_dtype)
+            full_mask = torch.zeros((B, max_total), device=device, dtype=torch.long)
+            ple_input_ids = torch.full((B, max_total), ple_neutral_id, device=device, dtype=torch.long)
+            full_labels: Optional[torch.Tensor] = (
+                torch.full((B, max_total), -100, device=device, dtype=torch.long)
+                if (tgt_emb_all is not None)
+                else None
+            )
+            full_label_weights: Optional[torch.Tensor] = (
+                torch.zeros((B, max_total), device=device, dtype=torch.float32)
+                if (tgt_emb_all is not None)
+                else None
+            )
+            chem_apply_mask = torch.ones((B, max_total), device=device, dtype=torch.bool)
+            for b in range(B):
+                L = row_lens[b]
+                full_embeds[b, :L] = row_embs[b]
+                full_mask[b, :L] = 1
+                ple_input_ids[b, :L] = row_ples[b]
+                chem_apply_mask[b, :L] = row_apply[b]
+                if full_labels is not None and full_label_weights is not None:
+                    full_labels[b, :L] = row_lbls[b]
+                    full_label_weights[b, :L] = row_lwts[b]
+            gather_joint = torch.tensor(joint_pos, device=device, dtype=torch.long)
+            gather_assay = torch.tensor(assay_pos, device=device, dtype=torch.long)
         else:
-            full_embeds = text_embeds
-            full_mask = attention_mask
-            full_labels = labels
-            K = 0
+            # Legacy fallback when batch provides only `input_ids` / `attention_mask` / `prompt_last_idx`
+            input_ids = batch["input_ids"].to(device)
+            attention_mask = batch["attention_mask"].to(device)
+            prompt_last_idx = batch["prompt_last_idx"].to(device)
+            labels = batch["labels"].to(device) if batch.get("labels") is not None else None
+            B = input_ids.shape[0]
+            text_embeds = embed_layer(input_ids)
+            emb_dtype = text_embeds.dtype
+            K = bridge_out.prefix_embeds.shape[1] if has_pref else 0
+            if K > 0:
+                prefix_embeds = bridge_out.prefix_embeds.to(dtype=emb_dtype)
+                full_embeds = torch.cat([prefix_embeds, text_embeds], dim=1)
+                full_mask = torch.cat([bridge_out.prefix_mask.to(dtype=attention_mask.dtype), attention_mask], dim=1)
+                ple_prefix = torch.full((B, K), ple_neutral_id, dtype=torch.long, device=device)
+                ple_input_ids = torch.cat([ple_prefix, input_ids], dim=1)
+                if labels is not None:
+                    prefix_ignore = torch.full((B, K), -100, device=device, dtype=labels.dtype)
+                    full_labels = torch.cat([prefix_ignore, labels], dim=1)
+                else:
+                    full_labels = None
+            else:
+                full_embeds = text_embeds
+                full_mask = attention_mask
+                ple_input_ids = input_ids
+                full_labels = labels
+            full_label_weights = (
+                (full_labels != -100).float() if full_labels is not None else None
+            )
+            chem_apply_mask = None
+            gather_joint = (prompt_last_idx + K).clamp(0, full_embeds.shape[1] - 1)
+            gather_assay = gather_joint
 
         if self.training and self.cfg.gradient_checkpointing and not full_embeds.requires_grad:
             full_embeds = full_embeds.detach().requires_grad_(True)
 
-        # Activate depth-matched injection context (caller clears AFTER backward!)
+        # Activate depth-matched injection context with causal Span-1 mask (caller clears AFTER backward!)
         if bridge_out.has_chem and bridge_out.injection_kv is not None:
-            self.bridge.set_active_context(bridge_out.injection_kv)
+            if isinstance(self.bridge, ChemDeepStackBridge):
+                self.bridge.set_active_context(bridge_out.injection_kv, apply_mask=chem_apply_mask)
+            else:
+                self.bridge.set_active_context(bridge_out.injection_kv)
         else:
             self.bridge.clear_context()
 
@@ -5024,16 +5676,10 @@ class QuantumVisionLLM(nn.Module):
                 except Exception:
                     self._backbone_accepts_ple = False
             if self._backbone_accepts_ple:
-                ple_eos_id = self._get_ple_pad_token_id()
-                if K > 0:
-                    ple_prefix = torch.full((B, K), ple_eos_id, dtype=torch.long, device=device)
-                    bb_kwargs["ple_input_ids"] = torch.cat([ple_prefix, input_ids], dim=1)
-                else:
-                    bb_kwargs["ple_input_ids"] = input_ids
+                bb_kwargs["ple_input_ids"] = ple_input_ids
             bb_out = backbone(**bb_kwargs)
-            last_hidden = bb_out.last_hidden_state  # (B, K + T, d_llm)
+            last_hidden = bb_out.last_hidden_state
             if full_labels is not None:
-                # Sparse target-only lm_head: avoids materializing (B, K+T, vocab) fp32 logits!
                 shift_labels = full_labels[:, 1:]
                 valid_tok = shift_labels != -100
                 if valid_tok.any():
@@ -5047,12 +5693,19 @@ class QuantumVisionLLM(nn.Module):
                         shift_labels[valid_tok],
                         reduction="none",
                     )
+                    if full_label_weights is not None:
+                        shift_w = full_label_weights[:, 1:]
+                        active_w = shift_w[valid_tok].clamp_min(0.0)
+                    else:
+                        active_w = torch.ones_like(active_loss)
                     row_ids = torch.arange(B, device=device).unsqueeze(1).expand_as(shift_labels)[valid_tok]
                     per_sample_sum = torch.zeros((B,), device=device, dtype=torch.float32).scatter_add(
-                        0, row_ids, active_loss
+                        0, row_ids, active_loss * active_w
                     )
-                    tok_count = valid_tok.sum(dim=-1).float().clamp_min(1.0)
-                    lm_loss_per_sample = per_sample_sum / tok_count
+                    per_sample_wsum = torch.zeros((B,), device=device, dtype=torch.float32).scatter_add(
+                        0, row_ids, active_w
+                    ).clamp_min(1e-6)
+                    lm_loss_per_sample = per_sample_sum / per_sample_wsum
                     has_tgt = valid_tok.any(dim=-1)
                     lm_loss = lm_loss_per_sample[has_tgt].mean()
                 else:
@@ -5078,21 +5731,22 @@ class QuantumVisionLLM(nn.Module):
                     ignore_index=-100,
                     reduction="none",
                 ).view(B, -1)
-                valid_tok = (shift_labels != -100).float()
-                tok_count = valid_tok.sum(dim=-1).clamp_min(1.0)
-                lm_loss_per_sample = (tok_loss * valid_tok).sum(dim=-1) / tok_count
-                has_tgt = valid_tok.sum(dim=-1) > 0
+                if full_label_weights is not None:
+                    tok_w = full_label_weights[:, 1:] * (shift_labels != -100).float()
+                else:
+                    tok_w = (shift_labels != -100).float()
+                tok_wsum = tok_w.sum(dim=-1).clamp_min(1e-6)
+                lm_loss_per_sample = (tok_loss * tok_w).sum(dim=-1) / tok_wsum
+                has_tgt = (shift_labels != -100).any(dim=-1)
                 if has_tgt.any():
                     lm_loss = lm_loss_per_sample[has_tgt].mean()
                 else:
                     lm_loss = lm_loss_per_sample.mean() * 0.0
 
-        # Gather hidden state at exact last prompt token index (shifted by K prefix tokens)
-        gather_idx = (prompt_last_idx.to(device=device) + K).clamp(0, last_hidden.shape[1] - 1)
         batch_arange = torch.arange(B, device=device)
-        h_prompt_last = last_hidden[batch_arange, gather_idx]  # (B, d_llm)
-
-        return h_prompt_last, lm_loss_per_sample, lm_loss
+        h_joint = last_hidden[batch_arange, gather_joint.clamp(0, last_hidden.shape[1] - 1)]
+        h_assay = last_hidden[batch_arange, gather_assay.clamp(0, last_hidden.shape[1] - 1)]
+        return h_joint, h_assay, lm_loss_per_sample, lm_loss
 
     def forward(
         self,
@@ -5131,6 +5785,20 @@ class QuantumVisionLLM(nn.Module):
             generator=generator,
         )
 
+        # Optional k-shot 3D in-assay support context (strictly un-mirrored; zeroed when perturb_mode="zero")
+        sup_mols = batch.get("support_mols")
+        if sup_mols is not None and any(bool(s) for s in sup_mols):
+            sup_even, sup_odd, has_sup = self.packer.encode_support_context(
+                sup_mols,
+                batch.get("support_labels") or [[] for _ in range(B)],
+                batch.get("support_pacts") or [[] for _ in range(B)],
+                device=device,
+                is_zeroed=packet.is_zeroed,
+            )
+            packet.support_even = sup_even
+            packet.support_odd = sup_odd
+            packet.has_support = has_sup
+
         lm_loss_per_sample: Optional[torch.Tensor] = None
         lm_loss: Optional[torch.Tensor] = None
 
@@ -5141,18 +5809,42 @@ class QuantumVisionLLM(nn.Module):
                 smiles_list=batch.get("smiles", None),
                 assay_texts=batch.get("assay_texts", None),
             )
+            # Clean assay-only hidden state for fast_probe too!
+            if batch.get("assay_texts") is not None:
+                clean_at = [str(t or "").strip() for t in batch["assay_texts"]]
+                has_at = torch.tensor([bool(t) for t in clean_at], device=device, dtype=torch.bool)
+                h_assay = (
+                    self.probe.assay_encoder(clean_at, device=device)
+                    if bool(has_at.any().item())
+                    else h_readout
+                )
+            else:
+                h_assay = h_readout
         else:
             assert self.bridge is not None
             bridge_out = self.bridge(packet)
-            h_readout, lm_loss_per_sample, lm_loss = self._run_llm_forward(
-                input_ids=batch["input_ids"].to(device),
-                attention_mask=batch["attention_mask"].to(device),
-                prompt_last_idx=batch["prompt_last_idx"].to(device),
-                labels=batch["labels"].to(device) if batch.get("labels") is not None else None,
+            h_readout, h_assay, lm_loss_per_sample, lm_loss = self._run_llm_forward(
+                batch=batch,
                 bridge_out=bridge_out,
             )
             atom_states = bridge_out.atom_states
             atom_mask = bridge_out.atom_mask
+
+        # Tier B1: fuse ESM-2 target protein embedding strictly onto molecule-free h_assay!
+        if (
+            self.target_esm2_proj is not None
+            and self.eta_esm2 is not None
+            and batch.get("target_esm2") is not None
+        ):
+            t_esm = batch["target_esm2"].to(device=device, dtype=h_assay.dtype)
+            t_mask = batch.get("has_target_esm2")
+            if t_mask is not None:
+                tm_f = t_mask.to(device=device, dtype=h_assay.dtype).unsqueeze(-1)
+            else:
+                tm_f = (t_esm.detach().float().abs().amax(dim=-1, keepdim=True) > 0.0).to(dtype=h_assay.dtype)
+            esm_proj_dtype = next(self.target_esm2_proj.parameters()).dtype
+            esm_delta = self.target_esm2_proj(t_esm.to(dtype=esm_proj_dtype)).to(dtype=h_assay.dtype)
+            h_assay = h_assay + torch.tanh(self.eta_esm2).to(dtype=h_assay.dtype) * esm_delta * tm_f
 
         # Group batch indices by benchmark so mixed-benchmark batches route cleanly to exact heads
         unique_bms = sorted(set(benchmarks))
@@ -5166,15 +5858,38 @@ class QuantumVisionLLM(nn.Module):
             if (packet.has_chem and packet.global_summary is not None and not packet.is_zeroed)
             else None
         )
+        chem_even_all = (
+            packet.global_even
+            if (packet.has_chem and packet.global_even is not None and not packet.is_zeroed)
+            else chem_pooled_all
+        )
+        chem_odd_all = (
+            packet.global_odd
+            if (packet.has_chem and packet.global_odd is not None and not packet.is_zeroed)
+            else None
+        )
+        sup_even_all = packet.support_even if (packet.support_even is not None and not packet.is_zeroed) else None
+        sup_odd_all = packet.support_odd if (packet.support_odd is not None and not packet.is_zeroed) else None
+
         for bm in unique_bms:
             idx_list = [i for i, b_name in enumerate(benchmarks) if b_name == bm]
             idx_t = torch.tensor(idx_list, device=device, dtype=torch.long)
             h_sub = h_readout[idx_t]
+            ha_sub = h_assay[idx_t]
             chem_sub = chem_pooled_all[idx_t] if chem_pooled_all is not None else None
+            ce_sub = chem_even_all[idx_t] if chem_even_all is not None else None
+            co_sub = chem_odd_all[idx_t] if chem_odd_all is not None else None
+            se_sub = sup_even_all[idx_t] if sup_even_all is not None else None
+            so_sub = sup_odd_all[idx_t] if sup_odd_all is not None else None
             bm_preds = self.heads.predict_benchmark(
                 bm,
                 h_sub,
+                h_assay=ha_sub,
                 chem_pooled=chem_sub,
+                chem_even=ce_sub,
+                chem_odd=co_sub,
+                support_even=se_sub,
+                support_odd=so_sub,
                 is_zeroed=packet.is_zeroed,
             )
             preds_by_bm[bm] = {"indices": idx_list, **bm_preds}
@@ -5195,6 +5910,12 @@ class QuantumVisionLLM(nn.Module):
         has_supervision = has_targets or (lm_loss is not None and lm_loss_weight > 0.0)
         total_loss: Optional[torch.Tensor] = None
         uncertainty_weights: Dict[str, float] = {}
+        # Explicit stable per-benchmark weights (replaces Kendall-Gal which inverted against fsmol_zeroshot!)
+        _EXPLICIT_BM_WEIGHTS: Dict[str, float] = {
+            "fsmol_zeroshot": 1.0,
+            "fsmol_stereo_cliff": 1.0,
+            "chidek_optical": 0.70,
+        }
         if has_supervision:
             if self.uncertainty_loss is not None:
                 losses_by_task: Dict[str, torch.Tensor] = {}
@@ -5211,20 +5932,30 @@ class QuantumVisionLLM(nn.Module):
                 elif task_loss is not None:
                     total_loss = task_loss_weight * task_loss
             else:
-                if task_loss is not None:
-                    total_loss = task_loss_weight * task_loss
+                if has_targets and task_loss_weight > 0.0:
+                    bm_terms: List[torch.Tensor] = []
+                    for bm in unique_bms:
+                        if bm == "pharm_instruct":
+                            continue
+                        idx_t = torch.tensor(preds_by_bm[bm]["indices"], device=device, dtype=torch.long)
+                        bw = _EXPLICIT_BM_WEIGHTS.get(bm, 1.0)
+                        bm_terms.append(bw * task_loss_per_sample[idx_t].mean())
+                        uncertainty_weights[bm] = bw
+                    if bm_terms:
+                        total_loss = task_loss_weight * (sum(bm_terms) / float(len(bm_terms)))
+                    elif task_loss is not None:
+                        total_loss = task_loss_weight * task_loss
                 if lm_loss is not None and lm_loss_weight > 0.0:
                     total_loss = (
                         lm_loss_weight * lm_loss
                         if total_loss is None
                         else (total_loss + lm_loss_weight * lm_loss)
                     )
+                    uncertainty_weights["lm"] = float(lm_loss_weight)
 
-        # Composite per-sample score s(text, chem) = higher when predicting ground truth accurately
-        # Used by MolPO-style Counterfactual Anti-Shortcut Margin Loss
+        # Pure task per-sample score for MolPO (excludes LM boilerplate so MolPO never runs
+        # gradient ascent on <answer></answer><eos> tokens!)
         score_per_sample = -task_loss_per_sample
-        if lm_loss_per_sample is not None and lm_loss_weight > 0.0:
-            score_per_sample = score_per_sample - lm_loss_weight * lm_loss_per_sample
 
         return {
             "loss": total_loss,
@@ -5236,6 +5967,7 @@ class QuantumVisionLLM(nn.Module):
             "uncertainty_weights": uncertainty_weights,
             "preds_by_benchmark": preds_by_bm,
             "h_readout": h_readout,
+            "h_assay": h_assay,
         }
 
     def compute_completion_logprobs(
@@ -5249,12 +5981,19 @@ class QuantumVisionLLM(nn.Module):
         mirror_flip: bool = False,
         swap_pairs: bool = False,
         perturb_mode: str = "none",
+        span1_ids: Optional[torch.Tensor] = None,
+        span1_lens: Optional[torch.Tensor] = None,
+        span2_ids: Optional[torch.Tensor] = None,
+        span2_lens: Optional[torch.Tensor] = None,
+        support_mols: Optional[Sequence[Sequence[Dict[str, Any]]]] = None,
+        support_labels: Optional[Sequence[Sequence[int]]] = None,
+        support_pacts: Optional[Sequence[Sequence[Optional[float]]]] = None,
     ) -> torch.Tensor:
         """Compute per-token log-probabilities `(B, T_comp)` of `completion_ids` conditioned
         on 3D chemistry + prompt across all 4 frontier backbone families (used by Stage-3 GRPO).
 
-        Packs each row contiguously as `[prefix_b, prompt_b[:L_b], completion_b[:C_b]]` with
-        right-padding ONLY after the completion (zero interior pad holes!).
+        Uses exact causal span-split `[Span1_b, prefix_b, Span2_b, completion_b]` (with
+        DeepStack masked OFF on Span 1) matching `_run_llm_forward` and `generate_text`!
         """
         assert self.llm is not None and self.bridge is not None
         device = next(self.heads.parameters()).device
@@ -5268,6 +6007,17 @@ class QuantumVisionLLM(nn.Module):
             mirror_flip=mirror_flip,
             swap_pairs=swap_pairs,
         )
+        if support_mols is not None and any(bool(s) for s in support_mols):
+            sup_even, sup_odd, has_sup = self.packer.encode_support_context(
+                support_mols,
+                support_labels or [[] for _ in range(B)],
+                support_pacts or [[] for _ in range(B)],
+                device=device,
+                is_zeroed=packet.is_zeroed,
+            )
+            packet.support_even = sup_even
+            packet.support_odd = sup_odd
+            packet.has_support = has_sup
         bridge_out = self.bridge(packet)
 
         prompt_ids_d = prompt_ids.to(device)
@@ -5276,75 +6026,136 @@ class QuantumVisionLLM(nn.Module):
         comp_mask_d = completion_mask.to(device).bool()
 
         embed_layer = self.llm.get_input_embeddings()
-        prompt_embeds_all = embed_layer(prompt_ids_d)
         comp_embeds_all = embed_layer(comp_ids_d)
-        emb_dtype = prompt_embeds_all.dtype
-        d_llm = prompt_embeds_all.shape[-1]
+        emb_dtype = comp_embeds_all.dtype
+        d_llm = comp_embeds_all.shape[-1]
+
+        has_spans = (
+            span1_ids is not None
+            and span1_lens is not None
+            and span2_ids is not None
+            and span2_lens is not None
+        )
+        if has_spans:
+            assert span1_ids is not None and span1_lens is not None and span2_ids is not None and span2_lens is not None
+            s1_ids_d = span1_ids.to(device)
+            s1_lens_d = span1_lens.to(device)
+            s2_ids_d = span2_ids.to(device)
+            s2_lens_d = span2_lens.to(device)
+            s1_emb_all = embed_layer(s1_ids_d)
+            s2_emb_all = embed_layer(s2_ids_d)
+            prompt_embeds_all = None
+        else:
+            s1_ids_d = s1_lens_d = s2_ids_d = s2_lens_d = s1_emb_all = s2_emb_all = None
+            prompt_embeds_all = embed_layer(prompt_ids_d)
 
         has_pref = bridge_out.has_chem and bridge_out.prefix_embeds.shape[1] > 0
         pref_embeds_all = bridge_out.prefix_embeds.to(dtype=emb_dtype) if has_pref else None
         pref_mask_all = bridge_out.prefix_mask.bool() if has_pref else None
-        ple_eos_id = self._get_ple_pad_token_id()
+        ple_neutral_id = self._get_ple_pad_token_id()
 
         row_embs: List[torch.Tensor] = []
         row_ples: List[torch.Tensor] = []
+        row_apply: List[torch.Tensor] = []
         row_lens: List[int] = []
         row_comp_starts: List[int] = []
 
         for b in range(B):
             parts_emb: List[torch.Tensor] = []
             parts_ple: List[torch.Tensor] = []
-            k_b = 0
-            if pref_embeds_all is not None and pref_mask_all is not None:
-                pm_b = pref_mask_all[b]
-                if pm_b.any():
-                    pe_b = pref_embeds_all[b][pm_b]
-                    k_b = int(pe_b.shape[0])
-                    parts_emb.append(pe_b)
-                    parts_ple.append(torch.full((k_b,), ple_eos_id, dtype=torch.long, device=device))
-
-            p_valid_b = prompt_mask_d[b]
-            if p_valid_b.any():
-                p_emb_b = prompt_embeds_all[b][p_valid_b]
-                p_ids_b = prompt_ids_d[b][p_valid_b]
+            parts_app: List[torch.Tensor] = []
+            prompt_tot = 0
+            if has_spans:
+                assert s1_ids_d is not None and s1_lens_d is not None and s2_ids_d is not None and s2_lens_d is not None
+                assert s1_emb_all is not None and s2_emb_all is not None
+                l1 = int(s1_lens_d[b].item())
+                if l1 > 0:
+                    parts_emb.append(s1_emb_all[b, :l1])
+                    parts_ple.append(s1_ids_d[b, :l1])
+                    parts_app.append(torch.zeros((l1,), dtype=torch.bool, device=device))
+                    prompt_tot += l1
+                if pref_embeds_all is not None and pref_mask_all is not None:
+                    pm_b = pref_mask_all[b]
+                    if pm_b.any():
+                        pe_b = pref_embeds_all[b][pm_b]
+                        k_b = int(pe_b.shape[0])
+                        parts_emb.append(pe_b)
+                        parts_ple.append(torch.full((k_b,), ple_neutral_id, dtype=torch.long, device=device))
+                        parts_app.append(torch.ones((k_b,), dtype=torch.bool, device=device))
+                        prompt_tot += k_b
+                l2 = int(s2_lens_d[b].item())
+                if l2 > 0:
+                    parts_emb.append(s2_emb_all[b, :l2])
+                    parts_ple.append(s2_ids_d[b, :l2])
+                    parts_app.append(torch.ones((l2,), dtype=torch.bool, device=device))
+                    prompt_tot += l2
+                elif prompt_tot == 0:
+                    parts_emb.append(s2_emb_all[b, :1])
+                    parts_ple.append(s2_ids_d[b, :1])
+                    parts_app.append(torch.ones((1,), dtype=torch.bool, device=device))
+                    prompt_tot += 1
             else:
-                p_emb_b = prompt_embeds_all[b, :1]
-                p_ids_b = prompt_ids_d[b, :1]
-            l_b = int(p_emb_b.shape[0])
-            parts_emb.append(p_emb_b)
-            parts_ple.append(p_ids_b)
+                assert prompt_embeds_all is not None
+                if pref_embeds_all is not None and pref_mask_all is not None:
+                    pm_b = pref_mask_all[b]
+                    if pm_b.any():
+                        pe_b = pref_embeds_all[b][pm_b]
+                        k_b = int(pe_b.shape[0])
+                        parts_emb.append(pe_b)
+                        parts_ple.append(torch.full((k_b,), ple_neutral_id, dtype=torch.long, device=device))
+                        parts_app.append(torch.ones((k_b,), dtype=torch.bool, device=device))
+                        prompt_tot += k_b
+                p_valid_b = prompt_mask_d[b]
+                if p_valid_b.any():
+                    p_emb_b = prompt_embeds_all[b][p_valid_b]
+                    p_ids_b = prompt_ids_d[b][p_valid_b]
+                else:
+                    p_emb_b = prompt_embeds_all[b, :1]
+                    p_ids_b = prompt_ids_d[b, :1]
+                l_b = int(p_emb_b.shape[0])
+                parts_emb.append(p_emb_b)
+                parts_ple.append(p_ids_b)
+                parts_app.append(torch.ones((l_b,), dtype=torch.bool, device=device))
+                prompt_tot += l_b
 
-            c_len_b = int(comp_mask_d[b].long().sum().item())
+            nz_c = comp_mask_d[b].nonzero(as_tuple=False)
+            c_len_b = int(nz_c[-1].item()) + 1 if nz_c.numel() > 0 else 0
             if c_len_b > 0:
                 c_emb_b = comp_embeds_all[b, :c_len_b]
                 c_ids_b = comp_ids_d[b, :c_len_b]
                 parts_emb.append(c_emb_b)
                 parts_ple.append(c_ids_b)
+                parts_app.append(torch.ones((c_len_b,), dtype=torch.bool, device=device))
 
             row_e = torch.cat(parts_emb, dim=0)
-            row_p = torch.cat(parts_ple, dim=0)
             row_embs.append(row_e)
-            row_ples.append(row_p)
+            row_ples.append(torch.cat(parts_ple, dim=0))
+            row_apply.append(torch.cat(parts_app, dim=0))
             row_lens.append(int(row_e.shape[0]))
-            # First completion token is predicted from position k_b + l_b - 1
-            row_comp_starts.append(k_b + l_b - 1)
+            row_comp_starts.append(max(prompt_tot - 1, 0))
 
         max_total = max(max(row_lens), 1)
         full_embeds = torch.zeros((B, max_total, d_llm), device=device, dtype=emb_dtype)
         full_mask = torch.zeros((B, max_total), device=device, dtype=prompt_mask.dtype)
-        ple_input_ids = torch.full((B, max_total), ple_eos_id, device=device, dtype=torch.long)
+        ple_input_ids = torch.full((B, max_total), ple_neutral_id, device=device, dtype=torch.long)
+        chem_apply_mask = torch.ones((B, max_total), device=device, dtype=torch.bool) if has_spans else None
 
         for b in range(B):
             L = row_lens[b]
             full_embeds[b, :L] = row_embs[b]
             full_mask[b, :L] = 1
             ple_input_ids[b, :L] = row_ples[b]
+            if chem_apply_mask is not None:
+                chem_apply_mask[b, :L] = row_apply[b]
 
         if self.training and self.cfg.gradient_checkpointing and not full_embeds.requires_grad:
             full_embeds = full_embeds.detach().requires_grad_(True)
 
         if bridge_out.has_chem and bridge_out.injection_kv is not None:
-            self.bridge.set_active_context(bridge_out.injection_kv)
+            if isinstance(self.bridge, ChemDeepStackBridge):
+                self.bridge.set_active_context(bridge_out.injection_kv, apply_mask=chem_apply_mask)
+            else:
+                self.bridge.set_active_context(bridge_out.injection_kv)
         else:
             self.bridge.clear_context()
 
@@ -5417,14 +6228,47 @@ class QuantumVisionLLM(nn.Module):
             swap_pairs=swap_pairs,
             generator=generator,
         )
+        sup_mols = batch.get("support_mols")
+        B_init = len(batch["mol_a"])
+        if sup_mols is not None and any(bool(s) for s in sup_mols):
+            sup_even, sup_odd, has_sup = self.packer.encode_support_context(
+                sup_mols,
+                batch.get("support_labels") or [[] for _ in range(B_init)],
+                batch.get("support_pacts") or [[] for _ in range(B_init)],
+                device=device,
+                is_zeroed=packet.is_zeroed,
+            )
+            packet.support_even = sup_even
+            packet.support_odd = sup_odd
+            packet.has_support = has_sup
+
         bridge_out = self.bridge(packet)
-        input_ids = batch["prompt_input_ids"].to(device)
-        attention_mask = batch["prompt_attention_mask"].to(device)
-        B = input_ids.shape[0]
         embed_layer = self.llm.get_input_embeddings()
-        text_embeds = embed_layer(input_ids)
-        emb_dtype = text_embeds.dtype
-        d_llm = text_embeds.shape[-1]
+        has_spans = (
+            batch.get("span1_ids") is not None
+            and batch.get("span2_ids") is not None
+            and batch.get("span1_lens") is not None
+            and batch.get("span2_lens") is not None
+        )
+        if has_spans:
+            s1_ids_all = batch["span1_ids"].to(device)
+            s2_ids_all = batch["span2_ids"].to(device)
+            s1_lens = batch["span1_lens"].to(device)
+            s2_lens = batch["span2_lens"].to(device)
+            s1_emb_all = embed_layer(s1_ids_all)
+            s2_emb_all = embed_layer(s2_ids_all)
+            B = s1_ids_all.shape[0]
+            emb_dtype = s2_emb_all.dtype
+            d_llm = s2_emb_all.shape[-1]
+            mask_dtype = torch.long
+        else:
+            input_ids = batch["prompt_input_ids"].to(device)
+            attention_mask = batch["prompt_attention_mask"].to(device)
+            B = input_ids.shape[0]
+            text_embeds = embed_layer(input_ids)
+            emb_dtype = text_embeds.dtype
+            d_llm = text_embeds.shape[-1]
+            mask_dtype = attention_mask.dtype
 
         pad_id = getattr(self.tokenizer, "pad_token_id", None)
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
@@ -5434,42 +6278,74 @@ class QuantumVisionLLM(nn.Module):
             eos_id = eos_id[0] if eos_id else None
         if pad_id is None:
             pad_id = eos_id if eos_id is not None else 0
-        ple_eos_id = self._get_ple_pad_token_id()
+        ple_neutral_id = self._get_ple_pad_token_id()
 
         has_pref = bridge_out.has_chem and bridge_out.prefix_embeds.shape[1] > 0
         pref_embeds_all = bridge_out.prefix_embeds.to(dtype=emb_dtype) if has_pref else None
         pref_mask_all = bridge_out.prefix_mask.bool() if has_pref else None
 
-        # Build contiguous per-row valid [prefix_b, prompt_b[:L_b]] and LEFT-PAD to max_len!
+        # Build contiguous per-row valid [Span1_b, Prefix_b, Span2_b] (or legacy [Prefix_b, prompt_b]) and LEFT-PAD!
         row_embs: List[torch.Tensor] = []
         row_ples: List[torch.Tensor] = []
+        row_apply: List[torch.Tensor] = []
         row_lens: List[int] = []
         for b in range(B):
             parts_e: List[torch.Tensor] = []
             parts_p: List[torch.Tensor] = []
-            if pref_embeds_all is not None and pref_mask_all is not None:
-                pm_b = pref_mask_all[b]
-                if pm_b.any():
-                    pe_b = pref_embeds_all[b][pm_b]
-                    parts_e.append(pe_b)
-                    parts_p.append(torch.full((int(pe_b.shape[0]),), ple_eos_id, dtype=torch.long, device=device))
-            valid_p = attention_mask[b].bool()
-            if valid_p.any():
-                parts_e.append(text_embeds[b][valid_p])
-                parts_p.append(input_ids[b][valid_p])
+            parts_a: List[torch.Tensor] = []
+            if has_spans:
+                l1 = int(s1_lens[b].item())
+                if l1 > 0:
+                    parts_e.append(s1_emb_all[b, :l1])
+                    parts_p.append(s1_ids_all[b, :l1])
+                    parts_a.append(torch.zeros((l1,), dtype=torch.bool, device=device))
+                if pref_embeds_all is not None and pref_mask_all is not None:
+                    pm_b = pref_mask_all[b]
+                    if pm_b.any():
+                        pe_b = pref_embeds_all[b][pm_b]
+                        k_b = int(pe_b.shape[0])
+                        parts_e.append(pe_b)
+                        parts_p.append(torch.full((k_b,), ple_neutral_id, dtype=torch.long, device=device))
+                        parts_a.append(torch.ones((k_b,), dtype=torch.bool, device=device))
+                l2 = int(s2_lens[b].item())
+                if l2 > 0:
+                    parts_e.append(s2_emb_all[b, :l2])
+                    parts_p.append(s2_ids_all[b, :l2])
+                    parts_a.append(torch.ones((l2,), dtype=torch.bool, device=device))
+                elif not parts_e:
+                    parts_e.append(s2_emb_all[b, :1])
+                    parts_p.append(s2_ids_all[b, :1])
+                    parts_a.append(torch.ones((1,), dtype=torch.bool, device=device))
             else:
-                parts_e.append(text_embeds[b, :1])
-                parts_p.append(input_ids[b, :1])
+                if pref_embeds_all is not None and pref_mask_all is not None:
+                    pm_b = pref_mask_all[b]
+                    if pm_b.any():
+                        pe_b = pref_embeds_all[b][pm_b]
+                        k_b = int(pe_b.shape[0])
+                        parts_e.append(pe_b)
+                        parts_p.append(torch.full((k_b,), ple_neutral_id, dtype=torch.long, device=device))
+                        parts_a.append(torch.ones((k_b,), dtype=torch.bool, device=device))
+                valid_p = attention_mask[b].bool()
+                if valid_p.any():
+                    pe_t = text_embeds[b][valid_p]
+                    parts_e.append(pe_t)
+                    parts_p.append(input_ids[b][valid_p])
+                    parts_a.append(torch.ones((int(pe_t.shape[0]),), dtype=torch.bool, device=device))
+                else:
+                    parts_e.append(text_embeds[b, :1])
+                    parts_p.append(input_ids[b, :1])
+                    parts_a.append(torch.ones((1,), dtype=torch.bool, device=device))
             re_b = torch.cat(parts_e, dim=0)
-            rp_b = torch.cat(parts_p, dim=0)
             row_embs.append(re_b)
-            row_ples.append(rp_b)
+            row_ples.append(torch.cat(parts_p, dim=0))
+            row_apply.append(torch.cat(parts_a, dim=0))
             row_lens.append(int(re_b.shape[0]))
 
         max_len = max(max(row_lens), 1)
         full_embeds = torch.zeros((B, max_len, d_llm), device=device, dtype=emb_dtype)
-        full_mask = torch.zeros((B, max_len), device=device, dtype=attention_mask.dtype)
-        prefill_ple_ids = torch.full((B, max_len), ple_eos_id, device=device, dtype=torch.long)
+        full_mask = torch.zeros((B, max_len), device=device, dtype=mask_dtype)
+        prefill_ple_ids = torch.full((B, max_len), ple_neutral_id, device=device, dtype=torch.long)
+        chem_apply_mask = torch.ones((B, max_len), device=device, dtype=torch.bool) if has_spans else None
 
         for b in range(B):
             L = row_lens[b]
@@ -5477,6 +6353,9 @@ class QuantumVisionLLM(nn.Module):
             full_embeds[b, pad_left:] = row_embs[b]
             full_mask[b, pad_left:] = 1
             prefill_ple_ids[b, pad_left:] = row_ples[b]
+            if chem_apply_mask is not None:
+                chem_apply_mask[b, :pad_left] = False
+                chem_apply_mask[b, pad_left:] = row_apply[b]
 
         gen_kwargs: Dict[str, Any] = {
             "inputs_embeds": full_embeds,
@@ -5486,6 +6365,7 @@ class QuantumVisionLLM(nn.Module):
             "num_return_sequences": int(num_return_sequences),
             "pad_token_id": pad_id,
             "eos_token_id": eos_id,
+            "use_cache": True,
         }
         if do_sample:
             gen_kwargs["temperature"] = max(float(temperature), 1e-4)
@@ -5499,26 +6379,54 @@ class QuantumVisionLLM(nn.Module):
             def _ple_override(emb: torch.Tensor) -> torch.Tensor:
                 if emb.shape[1] == prefill_ple_ids.shape[1]:
                     if emb.shape[0] == prefill_ple_ids.shape[0]:
-                        return prefill_ple_ids
+                        return prefill_ple_ids.to(device=emb.device)
                     if emb.shape[0] % prefill_ple_ids.shape[0] == 0:
-                        return prefill_ple_ids.repeat_interleave(
+                        return prefill_ple_ids.to(device=emb.device).repeat_interleave(
                             emb.shape[0] // prefill_ple_ids.shape[0], dim=0
                         )
-                return torch.full(emb.shape[:2], ple_eos_id, dtype=torch.long, device=emb.device)
+                return torch.full(emb.shape[:2], ple_neutral_id, dtype=torch.long, device=emb.device)
 
             backbone.reverse_embedding = _ple_override  # type: ignore[method-assign]
 
+        llm_was_training = bool(self.llm.training)
+        if llm_was_training and self.cfg.gradient_checkpointing:
+            self.llm.eval()
+
         try:
             if bridge_out.has_chem and bridge_out.injection_kv is not None:
-                self.bridge.set_active_context(bridge_out.injection_kv)
+                if isinstance(self.bridge, ChemDeepStackBridge):
+                    self.bridge.set_active_context(bridge_out.injection_kv, apply_mask=chem_apply_mask)
+                else:
+                    self.bridge.set_active_context(bridge_out.injection_kv)
             else:
                 self.bridge.clear_context()
             gen_ids = self.llm.generate(**gen_kwargs)
             decoded = self.tokenizer.batch_decode(gen_ids, skip_special_tokens=True)
+            if has_spans:
+                # Re-attach opening `<answer>` prompt register tag and truncate at the first `</answer>`
+                # so rambling past `</answer>` into a second tag never hijacks `parse_generated_answer`!
+                rep = max(int(num_return_sequences), 1)
+                prompt_has_open = batch.get("prompt_ends_with_answer_tag")
+                if prompt_has_open is not None:
+                    fixed_dec: List[str] = []
+                    for i, txt in enumerate(decoded):
+                        if bool(prompt_has_open[i // rep]):
+                            t_clean = txt
+                            if not t_clean.lstrip().lower().startswith("<answer>"):
+                                t_clean = f"<answer>{t_clean}"
+                            close_pos = t_clean.lower().find("</answer>")
+                            if close_pos != -1:
+                                t_clean = t_clean[: close_pos + len("</answer>")]
+                            fixed_dec.append(t_clean)
+                        else:
+                            fixed_dec.append(txt)
+                    decoded = fixed_dec
             if return_ids:
                 return decoded, gen_ids
             return decoded
         finally:
+            if llm_was_training and not self.llm.training:
+                self.llm.train()
             if backbone is not None and orig_reverse_emb is not None:
                 backbone.reverse_embedding = orig_reverse_emb  # type: ignore[method-assign]
             self.clear_bridge_context()

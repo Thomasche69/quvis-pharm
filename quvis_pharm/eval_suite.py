@@ -145,6 +145,10 @@ def compute_benchmark_metrics(benchmark: str, instances: Sequence[Dict[str, Any]
         pair_m = _compute_pair_consistency(instances)
         en = [x for x in instances if x.get("subset") == "enantiomer"]
         di = [x for x in instances if x.get("subset") == "diastereomer"]
+        by_assay_acc: Dict[str, List[float]] = defaultdict(list)
+        for x in instances:
+            by_assay_acc[str(x.get("assay_chembl_id") or "unknown")].append(1.0 if x.get("correct") else 0.0)
+        macro_acc = float(np.mean([float(np.mean(v)) for v in by_assay_acc.values()])) if by_assay_acc else acc
         dp_errs = [
             abs(float(x["delta_pact_pred"]) - float(x["delta_pact_true"]))
             for x in instances
@@ -152,6 +156,7 @@ def compute_benchmark_metrics(benchmark: str, instances: Sequence[Dict[str, Any]
         ]
         out = {
             "acc": _finite_float(acc),
+            "macro_acc": _finite_float(macro_acc),
             "auroc": _finite_float(auroc),
             "enantiomer_acc": _finite_float(np.mean([bool(x["correct"]) for x in en])) if en else 0.5,
             "diastereomer_acc": _finite_float(np.mean([bool(x["correct"]) for x in di])) if di else 0.5,
@@ -160,6 +165,7 @@ def compute_benchmark_metrics(benchmark: str, instances: Sequence[Dict[str, Any]
             "mirror_prob_gap": _finite_float(pair_m["mirror_prob_gap"]),
             "n_enantiomer": float(len(en)),
             "n_diastereomer": float(len(di)),
+            "n_assays_scored": float(len(by_assay_acc)),
             "n": float(len(instances)),
         }
         if dp_errs:
@@ -195,44 +201,70 @@ def compute_benchmark_metrics(benchmark: str, instances: Sequence[Dict[str, Any]
 # Global Derangement Helpers for Molecule Shuffle & Assay-Text Shuffle
 # ---------------------------------------------------------------------------
 
-def _build_global_mol_shuffle(records: Sequence[Dict[str, Any]], seed: int) -> List[List[str]]:
+def _build_global_mol_shuffle(
+    records: Sequence[Dict[str, Any]], seed: int
+) -> Tuple[List[List[str]], List[str]]:
+    """Globally derange BOTH 3D `mol_ids` AND `non_isomeric_smiles` together so
+    `shuffle_with_smiles` never leaks the true SMILES in prompt text!"""
     n = len(records)
     orig = [list(r.get("mol_ids") or []) for r in records]
+    orig_smi = [str((r.get("metadata") or {}).get("non_isomeric_smiles") or "") for r in records]
     if n <= 1:
-        return orig
+        return orig, orig_smi
     perm = make_derangement(n, generator=torch.Generator(device="cpu").manual_seed(seed))
-    out: List[List[str]] = []
+    n_uniq_smi = len({s for s in orig_smi if s})
+    out_ids: List[List[str]] = []
+    out_smi: List[str] = []
     for i, j in enumerate(perm):
-        cand = orig[j]
-        if cand == orig[i] and n > 2:
+        pick = j
+        set_i = set(orig[i])
+        bad_pair = (set(orig[pick]) == set_i) or (n_uniq_smi > 1 and orig_smi[pick] and orig_smi[pick] == orig_smi[i])
+        if bad_pair and n > 2:
             for off in range(1, n):
-                alt = orig[(j + off) % n]
-                if alt != orig[i]:
-                    cand = alt
+                alt = (j + off) % n
+                if set(orig[alt]) != set_i and (n_uniq_smi <= 1 or not orig_smi[alt] or orig_smi[alt] != orig_smi[i]):
+                    pick = alt
                     break
-        out.append(cand)
-    return out
+        out_ids.append(orig[pick])
+        out_smi.append(orig_smi[pick])
+    return out_ids, out_smi
 
 
-def _build_global_assay_shuffle(records: Sequence[Dict[str, Any]], seed: int) -> List[str]:
-    """Globally derange ChEMBL assay descriptions across DISTINCT assays while keeping molecules fixed!"""
+def _build_global_assay_shuffle(
+    records: Sequence[Dict[str, Any]], seed: int
+) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
+    """Globally derange ChEMBL assay descriptions, target_chembl_ids (ESM-2), AND
+    few-shot support sets together across DISTINCT assays while keeping query molecules fixed!"""
     n = len(records)
     orig_txt = [str(r.get("assay_text") or "") for r in records]
     orig_aid = [str((r.get("metadata") or {}).get("assay_chembl_id") or "") for r in records]
+    orig_tid = [str((r.get("metadata") or {}).get("target_chembl_id") or "") for r in records]
+    orig_sup = [
+        {
+            "support_mol_ids": list((r.get("metadata") or {}).get("support_mol_ids") or []),
+            "support_labels": list((r.get("metadata") or {}).get("support_labels") or []),
+            "support_pacts": list((r.get("metadata") or {}).get("support_pacts") or []),
+        }
+        for r in records
+    ]
     if n <= 1 or len(set(orig_aid)) <= 1:
-        return orig_txt
+        return orig_txt, orig_tid, orig_sup
     perm = make_derangement(n, generator=torch.Generator(device="cpu").manual_seed(seed))
-    out: List[str] = []
+    out_txt: List[str] = []
+    out_tid: List[str] = []
+    out_sup: List[Dict[str, Any]] = []
     for i, j in enumerate(perm):
-        cand = orig_txt[j]
-        if orig_aid[j] == orig_aid[i]:
+        pick = j
+        if orig_aid[pick] == orig_aid[i]:
             for off in range(1, n):
                 jj = (j + off) % n
                 if orig_aid[jj] != orig_aid[i]:
-                    cand = orig_txt[jj]
+                    pick = jj
                     break
-        out.append(cand)
-    return out
+        out_txt.append(orig_txt[pick])
+        out_tid.append(orig_tid[pick])
+        out_sup.append(orig_sup[pick])
+    return out_txt, out_tid, out_sup
 
 
 # ---------------------------------------------------------------------------
@@ -258,17 +290,20 @@ def evaluate_benchmark_condition(
     device = next(model.heads.parameters()).device
 
     mol_id_override: Optional[List[List[str]]] = None
+    smiles_override: Optional[List[str]] = None
     assay_text_override: Optional[List[str]] = None
+    target_id_override: Optional[List[str]] = None
+    support_override: Optional[List[Dict[str, Any]]] = None
     model_perturb = "none"
     mirror_flip = False
 
     if control == "shuffle":
         if len(records) >= 2:
-            mol_id_override = _build_global_mol_shuffle(records, seed=seed + 9137)
+            mol_id_override, smiles_override = _build_global_mol_shuffle(records, seed=seed + 9137)
         else:
             model_perturb = "shuffle"
     elif control == "assay_shuffle":
-        assay_text_override = _build_global_assay_shuffle(records, seed=seed + 6151)
+        assay_text_override, target_id_override, support_override = _build_global_assay_shuffle(records, seed=seed + 6151)
     elif control == "zero":
         model_perturb = "zero"
     elif control == "mirror":
@@ -283,7 +318,10 @@ def evaluate_benchmark_condition(
         cache=cache,
         prompt_mode=prompt_mode,
         mol_id_override=mol_id_override,
+        smiles_override=smiles_override,
         assay_text_override=assay_text_override,
+        target_id_override=target_id_override,
+        support_override=support_override,
         seed=seed,
     )
     collator = QuantumBatchCollator(
@@ -345,9 +383,9 @@ def evaluate_benchmark_condition(
 
             elif bm == "fsmol_stereo_cliff":
                 probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
-                dp_pred = bpred["delta_pact"].cpu().numpy()
+                dp_pred = bpred["delta_pact"].cpu().numpy() * 1.5
                 y_cls = targets["y_cls"][idxs].numpy()
-                y_reg = targets["y_reg"][idxs].numpy()
+                y_reg = targets["y_reg"][idxs].numpy() * 1.5
                 for loc, i in enumerate(idxs):
                     pr = float(probs[loc])
                     yt = int(round(float(y_cls[loc])))
@@ -473,7 +511,7 @@ def _select_stratified_gen_records(
             picked.append(by_assay[aid][1][0])
             if len(picked) >= max_samples:
                 break
-        return picked[:max_samples]
+        return picked[:max_samples] if picked else list(records[:max_samples])
 
     if bm in ("fsmol_stereo_cliff", "chidek_optical"):
         by_pair: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -526,6 +564,8 @@ def evaluate_generation(
     model.eval()
     clean_ok: List[float] = []
     zero_ok: List[float] = []
+    clean_parsed: List[float] = []
+    zero_parsed: List[float] = []
     by_pair: Dict[str, List[Tuple[str, Optional[str]]]] = defaultdict(list)
 
     for batch in loader:
@@ -538,6 +578,8 @@ def evaluate_generation(
             gold = _canonical_target_answer(batch["target_texts"][i], bm, y_cls=yc)
             pc, _ = parse_generated_answer(str(c_txts[i]), bm)
             pz, _ = parse_generated_answer(str(z_txts[i]), bm)
+            clean_parsed.append(1.0 if pc is not None else 0.0)
+            zero_parsed.append(1.0 if pz is not None else 0.0)
             clean_ok.append(1.0 if (gold is not None and pc == gold) else 0.0)
             zero_ok.append(1.0 if (gold is not None and pz == gold) else 0.0)
             pid = batch["pair_ids"][i]
@@ -546,6 +588,8 @@ def evaluate_generation(
 
     acc_c = float(np.mean(clean_ok)) if clean_ok else 0.0
     acc_z = float(np.mean(zero_ok)) if zero_ok else 0.0
+    pr_c = float(np.mean(clean_parsed)) if clean_parsed else 0.0
+    pr_z = float(np.mean(zero_parsed)) if zero_parsed else 0.0
     n_p, n_cons = 0, 0
     for grp in by_pair.values():
         if len(grp) == 2 and grp[0][0] != grp[1][0]:
@@ -556,6 +600,8 @@ def evaluate_generation(
     return {
         "gen_exact_acc": _finite_float(acc_c),
         "gen_exact_acc_zero": _finite_float(acc_z),
+        "gen_parse_rate": _finite_float(pr_c),
+        "gen_parse_rate_zero": _finite_float(pr_z),
         "gen_mcr": _finite_float(mcr),
         "gen_drop_zero": _finite_float(acc_c - acc_z),
         "gen_n": float(len(clean_ok)),
@@ -593,7 +639,7 @@ def run_evaluation(
     benchmarks: Optional[Sequence[str]] = None,
     run_tag: Optional[str] = None,
     batch_size: int = 16,
-    max_seq_len: int = 384,
+    max_seq_len: int = 512,
     prompt_modes: Sequence[str] = ("with_smiles", "blind"),
     controls: Sequence[str] = ("clean", "zero", "shuffle", "assay_shuffle", "mirror"),
     split: str = "test",
@@ -601,7 +647,7 @@ def run_evaluation(
     device_pref: str = "auto",
     load_in_4bit: Optional[bool] = None,
     eval_generation: bool = False,
-    eval_gen_max_samples: int = 64,
+    eval_gen_max_samples: int = 160,
 ) -> Dict[str, Any]:
     seed_everything(seed)
     ckpt_peek = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
@@ -731,14 +777,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-tag", type=str, default=None)
     p.add_argument("--split", choices=("train", "val", "test"), default="test")
     p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--max-seq-len", type=int, default=384)
+    p.add_argument("--max-seq-len", type=int, default=512)
     p.add_argument("--prompt-modes", type=str, default="with_smiles,blind")
     p.add_argument("--controls", type=str, default="clean,zero,shuffle,assay_shuffle,mirror")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--load-in-4bit", action="store_true", default=None)
     p.add_argument("--eval-generation", action="store_true")
-    p.add_argument("--eval-gen-max-samples", type=int, default=64)
+    p.add_argument("--eval-gen-max-samples", type=int, default=160)
     return p
 
 

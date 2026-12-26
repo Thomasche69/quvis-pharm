@@ -17,9 +17,9 @@ using real experimental ChEMBL / FS-Mol bioassays and experimental chiroptical d
                             pairs are built as exact 3D mirror images (z -> -z, 0.0 A
                             isometry error) so E(3)-invariant encoders & 2D fingerprints
                             are mathematically forced to 50.0% (0.0% flip consistency).
-  3. `chidek_optical`     : Pure real experimental 589 nm optical rotation sign (+ vs -)
-                            from ChiDeK (zero synthetic RDKit biaryls mixed in), testing
-                            quantum-electronic chirality beyond deterministic CIP rules.
+  3. `chidek_optical`     : TD-DFT (CAM-B3LYP/6-31G**) 589.3 nm optical rotation sign (+ vs -)
+                            from ChiDeK `hct_ecd_axial` (zero synthetic RDKit biaryls mixed in),
+                            testing quantum-electronic chirality beyond deterministic CIP rules.
   4. `pharm_instruct`     : Physics-grounded chiral pharmacology CoT strictly drawn from
                             train-split FS-Mol stereoisomer cliffs + classic chiral drug
                             pharmacology rationales (zero valid/test assay leakage).
@@ -40,10 +40,12 @@ import logging
 import math
 import os
 import pickle
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 from collections import defaultdict
@@ -54,7 +56,7 @@ import numpy as np
 
 logger = logging.getLogger("quvis_pharm.datasets")
 
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "2.0.0"
 
 # Live-verified ungated public URLs
 CLAMP_FSMOL_URL = "https://cloud.ml.jku.at/s/dCjrt9c4arbz6rF/download"
@@ -409,47 +411,334 @@ def numeric_nm_to_pact(val_nm: Any) -> Optional[float]:
         return None
 
 
-def format_assay_description(row: Dict[str, Any]) -> str:
-    """Format a rich, deterministic natural-language ChEMBL assay description."""
+_PUBCHEM_RELATED_RE = re.compile(r"\s*\[Related pubchem assays[^\]]*\]", re.IGNORECASE)
+_MULTI_WS_RE = re.compile(r"\s+")
+
+
+def resolve_chembl_target_metadata(
+    target_ids: Sequence[str],
+    cache_path: Path,
+    *,
+    offline: bool = False,
+    timeout: int = 20,
+) -> Dict[str, Dict[str, Any]]:
+    """Batch-resolve `target_chembl_id` -> ChEMBL pref_name, organism, UniProt accession,
+    gene symbols, protein family hierarchy, EC numbers, and canonical amino-acid sequence.
+
+    Cached permanently to `target_metadata.json` so subsequent runs require zero API calls.
+    Includes retries, protein-component regex filtering, HTTP-400 bisection, and secondary
+    UniProt accession resolution. Gracefully returns cached/empty entries when offline.
+    """
+    existing: Dict[str, Dict[str, Any]] = {}
+    cache_p = Path(cache_path)
+    if cache_p.exists():
+        try:
+            loaded = json.loads(cache_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+
+    clean_ids = sorted(
+        {
+            str(t).strip()
+            for t in target_ids
+            if str(t).strip() and str(t).strip().lower() not in ("nan", "none", "null")
+        }
+    )
+    missing = [t for t in clean_ids if t not in existing]
+    uniprot_re = re.compile(
+        r"^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})(?:-\d+)?$"
+    )
+
+    # Also collect cached targets that already resolved ChEMBL -> uniprot_id but are still missing sequences!
+    need_seq_cached = [
+        t
+        for t in clean_ids
+        if t in existing
+        and str((existing[t] or {}).get("uniprot_id") or "").strip()
+        and not str((existing[t] or {}).get("sequence") or "").strip()
+    ]
+    if (not missing and not need_seq_cached) or offline:
+        return existing
+
+    eff_timeout = max(float(timeout), 30.0)
+
+    def _fetch_json_with_retry(url: str, retries: int = 3) -> Optional[Dict[str, Any]]:
+        for attempt in range(retries):
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": "QuVis-Pharm/3.0", "Accept": "application/json"}
+                )
+                with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as herr:
+                if herr.code == 400:
+                    raise  # Let caller bisect bad accessions immediately
+                if attempt + 1 < retries:
+                    time.sleep(1.5 * (2 ** attempt))
+                else:
+                    raise
+            except Exception:
+                if attempt + 1 < retries:
+                    time.sleep(1.5 * (2 ** attempt))
+                else:
+                    raise
+        return None
+
+    acc_to_tids: Dict[str, List[str]] = defaultdict(list)
+    for tid in need_seq_cached:
+        c_acc = str(existing[tid].get("uniprot_id") or "").strip()
+        if c_acc and uniprot_re.match(c_acc):
+            acc_to_tids[c_acc].append(tid)
+
+    # 1. Batch-query ChEMBL target endpoint (50 IDs per request -> ~34 requests for all FS-Mol targets)
+    if missing:
+        logger.info("[targets] Resolving %d ChEMBL target IDs via ChEMBL + UniProt REST APIs...", len(missing))
+        consec_fail = 0
+        for start in range(0, len(missing), 50):
+            chunk = missing[start : start + 50]
+            q_ids = urllib.parse.quote(",".join(chunk))
+            url = f"https://www.ebi.ac.uk/chembl/api/data/target.json?target_chembl_id__in={q_ids}&limit=100"
+            try:
+                payload = _fetch_json_with_retry(url, retries=3) or {}
+                consec_fail = 0
+                for item in payload.get("targets") or []:
+                    tid = str(item.get("target_chembl_id") or "").strip()
+                    if not tid:
+                        continue
+                    comps = item.get("target_components") or []
+                    acc = ""
+                    genes: List[str] = []
+                    ec_list: List[str] = []
+                    comp_desc = ""
+                    # Prefer component_type == "PROTEIN" with regex-valid UniProt accession
+                    ordered_comps = sorted(
+                        comps,
+                        key=lambda c: 0 if str(c.get("component_type") or "").upper() == "PROTEIN" else 1,
+                    )
+                    for comp in ordered_comps:
+                        c_acc = str(comp.get("accession") or "").strip()
+                        if c_acc and not acc and uniprot_re.match(c_acc):
+                            acc = c_acc
+                        if not comp_desc and comp.get("component_description"):
+                            comp_desc = str(comp.get("component_description")).strip()
+                        for syn in comp.get("target_component_synonyms") or []:
+                            stype = str(syn.get("syn_type") or "").upper()
+                            sval = str(syn.get("component_synonym") or "").strip()
+                            if not sval:
+                                continue
+                            if stype == "GENE_SYMBOL" and sval not in genes and len(genes) < 3:
+                                genes.append(sval)
+                            elif stype == "EC_NUMBER" and sval not in ec_list and len(ec_list) < 2:
+                                ec_list.append(sval)
+                    existing[tid] = {
+                        "target_chembl_id": tid,
+                        "pref_name": str(item.get("pref_name") or comp_desc or "").strip(),
+                        "organism": str(item.get("organism") or "").strip(),
+                        "target_type": str(item.get("target_type") or "").strip(),
+                        "uniprot_id": acc,
+                        "gene_symbols": genes,
+                        "ec_numbers": ec_list,
+                        "protein_families": "",
+                        "sequence": "",
+                    }
+                    if acc:
+                        acc_to_tids[acc].append(tid)
+            except Exception as err:
+                consec_fail += 1
+                logger.warning(
+                    "[targets] ChEMBL batch %d..%d failed (%s); continuing gracefully.",
+                    start,
+                    start + len(chunk),
+                    err,
+                )
+                if consec_fail >= 3:
+                    logger.warning("[targets] 3 consecutive ChEMBL failures — stopping ChEMBL fetch.")
+                    break
+
+    # 2. Batch-query UniProt REST for amino-acid sequences + protein families (50 accessions per request)
+    def _apply_uniprot_entries(entries: Sequence[Dict[str, Any]], matched_accs: Set[str]) -> None:
+        for entry in entries:
+            prim = str(entry.get("primaryAccession") or "").strip()
+            sec_list = [str(s).strip() for s in (entry.get("secondaryAccessions") or []) if str(s).strip()]
+            hit_accs = [a for a in ([prim] + sec_list) if a in acc_to_tids]
+            if not hit_accs:
+                continue
+            seq = str((entry.get("sequence") or {}).get("value") or "").strip()
+            fams: List[str] = []
+            for cmt in entry.get("comments") or []:
+                if cmt.get("commentType") == "SIMILARITY":
+                    for tx in cmt.get("texts") or []:
+                        v = str(tx.get("value") or "").strip()
+                        if v:
+                            v = re.sub(r"^Belongs to the\s+", "", v, flags=re.IGNORECASE).rstrip(".")
+                            fams.append(v)
+            fam_str = "; ".join(fams[:2])
+            u_genes: List[str] = []
+            for g_obj in entry.get("genes") or []:
+                gn = str((g_obj.get("geneName") or {}).get("value") or "").strip()
+                if gn and gn not in u_genes and len(u_genes) < 3:
+                    u_genes.append(gn)
+            for acc in hit_accs:
+                matched_accs.add(acc)
+                for tid in acc_to_tids[acc]:
+                    rec = existing[tid]
+                    if seq:
+                        rec["sequence"] = seq
+                    if fam_str:
+                        rec["protein_families"] = fam_str
+                    if not rec["gene_symbols"] and u_genes:
+                        rec["gene_symbols"] = u_genes
+
+    def _fetch_uniprot_chunk(chunk_accs: List[str], matched_accs: Set[str]) -> bool:
+        if not chunk_accs:
+            return True
+        q_acc = urllib.parse.quote(",".join(chunk_accs))
+        url = (
+            f"https://rest.uniprot.org/uniprotkb/accessions?accessions={q_acc}"
+            "&fields=accession,protein_name,gene_names,sequence,protein_families,ec&format=json"
+        )
+        try:
+            payload = _fetch_json_with_retry(url, retries=3) or {}
+            _apply_uniprot_entries(payload.get("results") or [], matched_accs)
+            return True
+        except urllib.error.HTTPError as herr:
+            if herr.code == 400 and len(chunk_accs) > 1:
+                mid = len(chunk_accs) // 2
+                ok_l = _fetch_uniprot_chunk(chunk_accs[:mid], matched_accs)
+                ok_r = _fetch_uniprot_chunk(chunk_accs[mid:], matched_accs)
+                return ok_l or ok_r
+            logger.warning("[targets] UniProt HTTP %d on %s; skipping bad accession(s).", herr.code, chunk_accs[:3])
+            return False
+        except Exception as err:
+            logger.warning("[targets] UniProt chunk (%d accs) failed (%s); continuing.", len(chunk_accs), err)
+            return False
+
+    all_accs = sorted(acc_to_tids.keys())
+    if all_accs:
+        logger.info("[targets] Fetching UniProt sequences & families for %d unique accessions...", len(all_accs))
+        matched_accs: Set[str] = set()
+        consec_u_fail = 0
+        for start in range(0, len(all_accs), 50):
+            chunk = all_accs[start : start + 50]
+            if _fetch_uniprot_chunk(chunk, matched_accs):
+                consec_u_fail = 0
+            else:
+                consec_u_fail += 1
+                if consec_u_fail >= 3:
+                    logger.warning("[targets] 3 consecutive UniProt failures — stopping UniProt fetch.")
+                    break
+
+        # Fallback query for merged/secondary UniProt accessions omitted by /accessions
+        still_missing = [a for a in all_accs if a not in matched_accs and "-" not in a]
+        if still_missing and consec_u_fail < 3:
+            logger.info("[targets] Resolving %d secondary/merged UniProt accessions...", len(still_missing))
+            for start in range(0, len(still_missing), 20):
+                chunk = still_missing[start : start + 20]
+                q_str = urllib.parse.quote(" OR ".join(f"sec_acc:{a}" for a in chunk))
+                url = (
+                    f"https://rest.uniprot.org/uniprotkb/search?query={q_str}&size=50"
+                    "&fields=accession,protein_name,gene_names,sequence,protein_families,ec&format=json"
+                )
+                try:
+                    payload = _fetch_json_with_retry(url, retries=2) or {}
+                    _apply_uniprot_entries(payload.get("results") or [], matched_accs)
+                except Exception as err:
+                    logger.debug("[targets] Secondary UniProt lookup failed (%s).", err)
+
+    if existing:
+        cache_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = cache_p.with_suffix(".tmp")
+        tmp_p.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        tmp_p.replace(cache_p)
+    n_seq = sum(1 for v in existing.values() if v.get("sequence"))
+    logger.info("[targets] Cached %d targets (%d with UniProt sequences) -> %s", len(existing), n_seq, cache_p)
+    return existing
+
+
+def _format_variant_sequence(raw_val: Any) -> str:
+    if raw_val is None:
+        return ""
+    if isinstance(raw_val, dict):
+        mut = str(raw_val.get("mutation") or "").strip()
+        acc = str(raw_val.get("accession") or "").strip()
+        return f"{acc}:{mut}" if (acc and mut) else (mut or acc)
+    s = str(raw_val).strip()
+    if s.lower() in ("nan", "none", "null", "[]", "{}", ""):
+        return ""
+    m_mut = re.search(r"['\"]mutation['\"]\s*:\s*['\"]([^'\"]+)['\"]", s)
+    if m_mut:
+        return m_mut.group(1).strip()
+    return s[:80]
+
+
+def format_assay_description(
+    row: Dict[str, Any],
+    target_meta: Optional[Dict[str, Any]] = None,
+    *,
+    max_desc_chars: int = 800,
+) -> str:
+    """Format a rich, boilerplate-cleaned natural-language ChEMBL assay + target description."""
+    def _clean(x: Any) -> str:
+        s = str(x or "").strip()
+        return "" if s.lower() in ("nan", "none", "null", "[]", "{}") else s
+
     parts: List[str] = []
-    desc = str(row.get("description") or "").strip()
-    atype = str(row.get("assay_type_description") or "").strip()
-    bao = str(row.get("bao_label") or "").strip()
-    org = str(row.get("assay_organism") or "").strip()
-    cell = str(row.get("assay_cell_type") or "").strip()
-    tissue = str(row.get("assay_tissue") or "").strip()
-    target_id = str(row.get("target_chembl_id") or "").strip()
-    conf = str(row.get("confidence_description") or "").strip()
+    target_id = _clean(row.get("target_chembl_id"))
+    tmeta = target_meta or {}
+    pref_name = _clean(tmeta.get("pref_name"))
+    genes = [str(g).strip() for g in (tmeta.get("gene_symbols") or []) if str(g).strip()]
+    fam = _clean(tmeta.get("protein_families"))
+    ecs = [str(e).strip() for e in (tmeta.get("ec_numbers") or []) if str(e).strip()]
 
-    def _clean(x: str) -> str:
-        return "" if x.lower() in ("nan", "none", "null", "[]", "") else x
+    if pref_name:
+        gene_tag = f" ({'/'.join(genes[:2])})" if genes else ""
+        parts.append(f"Target: {pref_name}{gene_tag}")
+    elif target_id:
+        parts.append(f"Target: {target_id}")
+    if fam:
+        parts.append(f"Family: {fam[:120]}")
+    if ecs:
+        parts.append(f"EC: {ecs[0]}")
 
-    desc = _clean(desc)
-    atype = _clean(atype)
-    bao = _clean(bao)
-    org = _clean(org)
-    cell = _clean(cell)
-    tissue = _clean(tissue)
-    target_id = _clean(target_id)
-    conf = _clean(conf)
+    atype = _clean(row.get("assay_type_description"))
+    bao = _clean(row.get("bao_label"))
+    org = _clean(row.get("assay_organism")) or _clean(tmeta.get("organism"))
+    subcell = _clean(row.get("assay_subcellular_fraction"))
+    tissue = _clean(row.get("assay_tissue"))
+    cell = _clean(row.get("assay_cell_type"))
+    test_type = _clean(row.get("assay_test_type"))
+    var_seq = _format_variant_sequence(row.get("variant_sequence"))
 
     if atype:
         parts.append(f"Assay Type: {atype}")
     if bao:
         parts.append(f"Format: {bao}")
+    if test_type:
+        parts.append(f"Setting: {test_type}")
     if org:
         parts.append(f"Organism: {org}")
+    if subcell:
+        parts.append(f"Subcell: {subcell}")
     if tissue:
         parts.append(f"Tissue: {tissue}")
     if cell:
-        parts.append(f"Cell Type: {cell}")
-    if target_id:
-        parts.append(f"Target: {target_id}")
-    if conf:
-        parts.append(f"Confidence: {conf}")
+        parts.append(f"Cell: {cell}")
+    if var_seq:
+        parts.append(f"Variant: {var_seq}")
+
+    desc = _clean(row.get("description"))
+    if desc:
+        desc = _PUBCHEM_RELATED_RE.sub("", desc)
+        desc = _MULTI_WS_RE.sub(" ", desc).strip()
+        if max_desc_chars > 0 and len(desc) > max_desc_chars:
+            head_n = int(max_desc_chars * 0.75)
+            tail_n = max_desc_chars - head_n - 5
+            desc = f"{desc[:head_n].rstrip()} ... {desc[-tail_n:].lstrip()}"
+
     header = " | ".join(parts)
     if desc and header:
-        # Put structured ChEMBL metadata FIRST so target/assay-type/organism are never truncated
         return f"[{header}] {desc}"
     return desc or header or "Unspecified ChEMBL bioassay."
 
@@ -575,18 +864,25 @@ def _load_fsmol_tables(cache_dir: Path):
     return act, assays, c_smi
 
 
-def _build_assay_lookup(assays_df: Any) -> Dict[int, Dict[str, Any]]:
+def _build_assay_lookup(
+    assays_df: Any,
+    target_meta_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[int, Dict[str, Any]]:
     lookup: Dict[int, Dict[str, Any]] = {}
+    tmap = target_meta_map or {}
     for row_idx, row in enumerate(assays_df.to_dict(orient="records")):
         aid = int(row.get("AID", row_idx))
         split_raw = str(row.get("split", "train")).strip().lower()
         split = "val" if split_raw == "valid" else split_raw
+        tid = str(row.get("target_chembl_id") or "").strip()
+        tmeta = tmap.get(tid)
         lookup[aid] = {
             "assay_idx": aid,
             "chembl_id": str(row.get("CHEMBL_ID") or row.get("assay_chembl_id") or f"ASSAY_{aid}"),
-            "target_chembl_id": str(row.get("target_chembl_id") or ""),
+            "target_chembl_id": tid,
+            "target_pref_name": str((tmeta or {}).get("pref_name") or ""),
             "split": split,
-            "assay_text": format_assay_description(row),
+            "assay_text": format_assay_description(row, target_meta=tmeta),
             "raw_description": str(row.get("description") or ""),
             "assay_type": str(row.get("assay_type_description") or ""),
             "organism": str(row.get("assay_organism") or ""),
@@ -649,25 +945,25 @@ def build_fsmol_zeroshot(
     cache_dir: Path,
     *,
     seed: int = 42,
-    max_train_assays: int = 300,
+    max_train_assays: int = 4938,
     max_val_assays: int = 40,
     max_test_assays: int = 157,
-    max_mols_per_train_assay: int = 32,
+    max_mols_per_train_assay: int = 16,
     max_mols_per_val_assay: int = 32,
-    max_mols_per_test_assay: int = 48,
+    max_mols_per_test_assay: int = 128,
     max_heavy_atoms: int = 60,
     optimize_3d: bool = True,
+    target_meta_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Build official zero-shot FS-Mol assay-text bioactivity benchmark.
+    """Build official zero-shot FS-Mol assay-text bioactivity benchmark (v3: schema 2.0.0).
 
     Strictly preserves official FS-Mol assay splits (`train` / `val` / `test`, zero assay
-    overlap). When caps are set (`> 0`), deterministically prioritizes stereoisomer-rich
-    assays and preserves all `is_cliff == True` & stereoisomer-pair rows within selected
-    assays before balanced active/inactive fill. Set any cap to `0` for uncapped full data.
+    overlap) with resolved ChEMBL/UniProt target metadata and uniform balanced per-assay
+    sampling (eliminating train/test `is_cliff` selection shift and finite-sample AP bias).
     """
     Chem, _, _ = _import_rdkit()
     act, assays_df, c_smi = _load_fsmol_tables(cache_dir)
-    assay_info = _build_assay_lookup(assays_df)
+    assay_info = _build_assay_lookup(assays_df, target_meta_map=target_meta_map)
     smiles_arr = c_smi["CanonicalSMILES"].astype(str).tolist()
 
     # Pre-group activity rows by (split, assay_idx)
@@ -727,13 +1023,11 @@ def build_fsmol_zeroshot(
         for aid in aids:
             items = a_map[aid]
             if mcap > 0 and len(items) > mcap:
-                # Preserve cliffs & chiral compounds first, then balanced active/inactive
+                # Uniform deterministic balanced active/inactive selection (identical rule across train/val/test,
+                # avoiding test-only `is_cliff` selection shift while preserving natural stereoisomers)
                 pos_items = [x for x in items if x[1] == 1]
                 neg_items = [x for x in items if x[1] == 0]
-                key_fn = lambda x: (
-                    0 if x[3] else (1 if "@" in smiles_arr[x[0]] else 2),
-                    deterministic_hash_key(f"{aid}:{x[0]}", seed),
-                )
+                key_fn = lambda x: deterministic_hash_key(f"{aid}:{x[0]}", seed)
                 pos_items.sort(key=key_fn)
                 neg_items.sort(key=key_fn)
                 half = max(1, mcap // 2)
@@ -806,6 +1100,15 @@ def build_fsmol_zeroshot(
             tid = f"task__fsmol__{ainfo['chembl_id']}__cid_{cid:06d}"
             assay_txt = ainfo["assay_text"]
             non_iso = cmeta["non_iso"]
+            q_ws = (
+                f"Compound (non-isomeric SMILES: {non_iso}). "
+                f"Using both the biological assay description and the 3D quantum/chiral molecular embeddings, "
+                f"predict whether this compound is Active or Inactive in this assay. Answer Active or Inactive."
+            )
+            q_bl = (
+                f"Using both the biological assay description and the 3D quantum/chiral molecular embeddings, "
+                f"predict whether this compound is Active or Inactive in this assay. Answer Active or Inactive."
+            )
             tasks_by_split[sp].append(
                 {
                     "task_id": tid,
@@ -815,17 +1118,10 @@ def build_fsmol_zeroshot(
                     "task_type": "binary_cls",
                     "mol_ids": [cmeta["mol_id"]],
                     "assay_text": assay_txt,
-                    "prompt_with_smiles": (
-                        f"Bioassay: {assay_txt}\n"
-                        f"Compound (non-isomeric SMILES: {non_iso}). "
-                        f"Using both the biological assay description and the 3D quantum/chiral molecular embeddings, "
-                        f"predict whether this compound is Active or Inactive in this assay. Answer Active or Inactive."
-                    ),
-                    "prompt_blind": (
-                        f"Bioassay: {assay_txt}\n"
-                        f"Using both the biological assay description and the 3D quantum/chiral molecular embeddings, "
-                        f"predict whether this compound is Active or Inactive in this assay. Answer Active or Inactive."
-                    ),
+                    "question_with_smiles": q_ws,
+                    "question_blind": q_bl,
+                    "prompt_with_smiles": f"Bioassay: {assay_txt}\n{q_ws}",
+                    "prompt_blind": f"Bioassay: {assay_txt}\n{q_bl}",
                     "target_value": int(y),
                     "target_text": "Active" if int(y) == 1 else "Inactive",
                     "metadata": {
@@ -878,49 +1174,67 @@ def build_fsmol_stereo_cliff(
     cv_fold: Optional[int] = None,
     n_folds: int = 5,
     max_train_pairs: int = 0,
+    few_shot_k: int = 4,
     max_heavy_atoms: int = 60,
     optimize_3d: bool = True,
+    target_meta_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Build real experimental matched stereoisomer & enantiomer activity-cliff benchmark.
+    """Build real experimental matched stereoisomer & enantiomer activity-cliff benchmark (v3).
 
-    Every pair `(eutomer, distomer)` shares the EXACT same non-isomeric 2D graph and the
-    EXACT same ChEMBL bioassay, with opposite binary activity (`1` vs `0`).
-    For exact enantiomer pairs (every CIP stereocenter inverted), the partner 3D conformer
-    is constructed as an EXACT isometric 3D mirror image (`z -> -z`, `0.0 A` pairwise distance
-    error) whenever RDKit confirms exact CIP flip — eliminating conformer noise so E(3)
-    encoders (`Uni-Mol2`, `MACE l=0`) are mathematically guaranteed 50.0% (0.0% MCR).
-
-    Split mode:
-      - `cv_fold=None` (default): 100% official `FS-Mol` split (zero unseen-assay leakage).
-      - `cv_fold in 0..4`: assay-grouped 5-fold CV over all ~725 stereoisomer-cliff assays.
+    Improvements in v3:
+      - Rejects partially unassigned racemates (`includeUnassigned=True` checks for `"?"`).
+      - Verifies exact canonical isomeric SMILES equality (including E/Z double bonds) before
+        applying exact 3D isometric mirror (`z -> -z`).
+      - Attaches `few_shot_k` disjoint in-assay support molecules (2 active + 2 inactive,
+        strictly excluding the query pair's non-isomeric scaffold) so unseen-pocket chiral
+        handedness is physically identifiable!
     """
     Chem, _, _ = _import_rdkit()
     act, assays_df, c_smi = _load_fsmol_tables(cache_dir)
-    assay_info = _build_assay_lookup(assays_df)
+    assay_info = _build_assay_lookup(assays_df, target_meta_map=target_meta_map)
     smiles_arr = c_smi["CanonicalSMILES"].astype(str).tolist()
 
     # Filter strictly to chiral compounds (`@`) first for speed
     chiral_cids = {idx for idx, s in enumerate(smiles_arr) if "@" in s}
     act_chiral = act[act["compound_idx"].isin(chiral_cids)]
 
-    # Canonicalize chiral compounds once
+    # Canonicalize fully stereodefined chiral compounds (reject partial racemates with unassigned `?`!)
     comp_parsed: Dict[int, Dict[str, Any]] = {}
+    n_partial_racemate_skipped = 0
     for cid in sorted(act_chiral["compound_idx"].unique().tolist()):
         s = smiles_arr[int(cid)]
         m = Chem.MolFromSmiles(s)
         if m is None or m.GetNumHeavyAtoms() > max_heavy_atoms or m.GetNumHeavyAtoms() < 3:
             continue
-        centers = Chem.FindMolChiralCenters(m, includeUnassigned=False, useLegacyImplementation=False)
-        if not centers:
+        all_centers = Chem.FindMolChiralCenters(m, includeUnassigned=True, useLegacyImplementation=False)
+        if not all_centers:
+            continue
+        if any(c[1] == "?" for c in all_centers):
+            n_partial_racemate_skipped += 1
             continue
         comp_parsed[int(cid)] = {
             "mol": m,
             "non_iso": canonical_non_isomeric_smiles(m),
             "iso": canonical_isomeric_smiles(m),
-            "cips": tuple(c[1] for c in centers),
-            "center_atoms": tuple(c[0] for c in centers),
-            "n_centers": len(centers),
+            "cips": tuple(c[1] for c in all_centers),
+            "center_atoms": tuple(c[0] for c in all_centers),
+            "n_centers": len(all_centers),
         }
+    logger.info(
+        "[fsmol_stereo_cliff] Fully stereodefined chiral compounds=%d (filtered %d partial racemates).",
+        len(comp_parsed),
+        n_partial_racemate_skipped,
+    )
+
+    # Pre-index all assay rows for disjoint k-shot support selection
+    assay_support_pool: Dict[int, List[Tuple[int, int, Optional[float]]]] = defaultdict(list)
+    if few_shot_k > 0:
+        for row in act.itertuples(index=False):
+            aid = int(row.assay_idx)
+            if aid in assay_info:
+                assay_support_pool[aid].append(
+                    (int(row.compound_idx), int(row.activity), numeric_nm_to_pact(getattr(row, "activity_numeric", None)))
+                )
 
     # Group by (assay_idx, non_isomeric_smiles)
     by_assay_ni: Dict[Tuple[int, str], Dict[str, Tuple[int, int, Optional[float]]]] = defaultdict(dict)
@@ -946,7 +1260,7 @@ def build_fsmol_stereo_cliff(
             continue
 
         # Prefer exact enantiomer pair if present, else strongest delta_pact diastereomer pair
-        best_pair: Optional[Tuple[int, float, Tuple[int, str, Optional[float]], Tuple[int, str, Optional[float]], str]] = None
+        best_pair: Optional[Tuple[int, float, Optional[float], Tuple[int, str, Optional[float]], Tuple[int, str, Optional[float]], str]] = None
         for a_it in actives:
             pa = comp_parsed[a_it[0]]
             for b_it in inactives:
@@ -957,12 +1271,13 @@ def build_fsmol_stereo_cliff(
                     and all((x == "R" and y == "S") or (x == "S" and y == "R") for x, y in zip(pa["cips"], pb["cips"]))
                 )
                 rel = "enantiomer" if is_enant else "diastereomer"
-                dp = (a_it[2] - b_it[2]) if (a_it[2] is not None and b_it[2] is not None) else 0.0
-                rank_key = (1 if is_enant else 0, dp)
+                dp_opt = (a_it[2] - b_it[2]) if (a_it[2] is not None and b_it[2] is not None) else None
+                dp_rank = dp_opt if dp_opt is not None else 0.0
+                rank_key = (1 if is_enant else 0, dp_rank)
                 if best_pair is None or rank_key > (best_pair[0], best_pair[1]):
-                    best_pair = (rank_key[0], rank_key[1], a_it, b_it, rel)
+                    best_pair = (rank_key[0], rank_key[1], dp_opt, a_it, b_it, rel)
         if best_pair is not None:
-            _, dp, act_it, inact_it, rel = best_pair
+            _, _dp_rank, dp_opt, act_it, inact_it, rel = best_pair
             raw_pairs.append(
                 {
                     "assay_idx": aid,
@@ -977,7 +1292,7 @@ def build_fsmol_stereo_cliff(
                     "distomer_cid": inact_it[0],
                     "distomer_iso": inact_it[1],
                     "distomer_pact": inact_it[2],
-                    "delta_pact": dp,
+                    "delta_pact": dp_opt,
                     "stereo_relation": rel,
                 }
             )
@@ -1016,6 +1331,18 @@ def build_fsmol_stereo_cliff(
 
     molecules: List[Dict[str, Any]] = []
     seen_mol_ids: Set[str] = set()
+    # Lazily cached non-isomeric SMILES for EVERY candidate support cid (including racemates/partial racemates!)
+    cid_to_non_iso: Dict[int, str] = {cid: info["non_iso"] for cid, info in comp_parsed.items()}
+    sup_embed_failed: Set[int] = set()
+
+    def _get_cid_non_iso(s_cid: int) -> str:
+        if s_cid in cid_to_non_iso:
+            return cid_to_non_iso[s_cid]
+        m_tmp = Chem.MolFromSmiles(str(smiles_arr[s_cid]))
+        ni_val = canonical_non_isomeric_smiles(m_tmp) if m_tmp is not None else ""
+        cid_to_non_iso[s_cid] = ni_val
+        return ni_val
+
     tasks_by_split: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": [], "test": []}
     n_exact_mirror_built = 0
     max_mirror_iso_err = 0.0
@@ -1025,7 +1352,7 @@ def build_fsmol_stereo_cliff(
         "test": {"enantiomer": 0, "diastereomer": 0},
     }
 
-    for p_idx, p in enumerate(raw_pairs):
+    for p in raw_pairs:
         sp = p["split"]
         if sp not in tasks_by_split:
             continue
@@ -1034,38 +1361,43 @@ def build_fsmol_stereo_cliff(
         m_e_2d = comp_parsed[cid_e]["mol"]
         m_d_2d = comp_parsed[cid_d]["mol"]
 
+        # Key conformer seeds & mol_ids strictly by (assay_chembl_id, cid_e, cid_d) — NEVER shifting p_idx!
         m_e_3d = embed_3d_deterministic(
-            m_e_2d, seed=deterministic_int_seed(f"cliff_e:{p_idx}:{cid_e}", seed), optimize=optimize_3d
+            m_e_2d, seed=deterministic_int_seed(f"cliff_e:{p['assay_chembl_id']}:{cid_e}:{cid_d}", seed), optimize=optimize_3d
         )
         if m_e_3d is None:
             continue
 
-        # For exact enantiomers, construct exact z -> -z isometric mirror whenever CIP matches!
+        # For exact enantiomers, construct exact z -> -z isometric mirror ONLY when canonical
+        # isomeric SMILES (including all chiral centers AND E/Z double bonds!) matches distomer exactly!
         exact_mirror_used = False
         m_d_3d = None
-        if p["stereo_relation"] == "enantiomer":
-            cand_mir = mirror_mol_z(m_e_3d)
-            c_e_3d = Chem.FindMolChiralCenters(m_e_3d, includeUnassigned=False, useLegacyImplementation=False)
-            c_d_3d = Chem.FindMolChiralCenters(cand_mir, includeUnassigned=False, useLegacyImplementation=False)
-            if (
-                len(c_e_3d) == len(c_d_3d) > 0
-                and all((a[1] == "R" and b[1] == "S") or (a[1] == "S" and b[1] == "R") for a, b in zip(c_e_3d, c_d_3d))
-            ):
-                m_d_3d = cand_mir
-                exact_mirror_used = True
-                n_exact_mirror_built += 1
+        cand_mir = mirror_mol_z(m_e_3d)
+        try:
+            mir_iso = canonical_isomeric_smiles(Chem.RemoveHs(cand_mir))
+        except Exception:
+            mir_iso = ""
+        if mir_iso and mir_iso == p["distomer_iso"]:
+            m_d_3d = cand_mir
+            exact_mirror_used = True
+            p["stereo_relation"] = "enantiomer"
+            n_exact_mirror_built += 1
+        elif p["stereo_relation"] == "enantiomer":
+            # CIP zip thought enantiomer, but exact mirror SMILES differed (e.g. E/Z or atom-order mismatch)
+            p["stereo_relation"] = "diastereomer"
 
         if m_d_3d is None:
             m_d_3d = embed_3d_deterministic(
-                m_d_2d, seed=deterministic_int_seed(f"cliff_d:{p_idx}:{cid_d}", seed), optimize=optimize_3d
+                m_d_2d, seed=deterministic_int_seed(f"cliff_d:{p['assay_chembl_id']}:{cid_e}:{cid_d}", seed), optimize=optimize_3d
             )
         if m_d_3d is None:
             continue
 
         gid = f"assay::{p['assay_chembl_id']}"
-        pair_id = f"cliff_pair__{p['assay_chembl_id']}__{p_idx:05d}"
-        mid_e = f"stereo_cliff__{p_idx:05d}__eutomer"
-        mid_d = f"stereo_cliff__{p_idx:05d}__distomer"
+        pair_key = f"{p['assay_chembl_id']}__{cid_e}_{cid_d}"
+        pair_id = f"cliff_pair__{pair_key}"
+        mid_e = f"stereo_cliff__{pair_key}__eutomer"
+        mid_d = f"stereo_cliff__{pair_key}__distomer"
 
         rec_e = extract_mol_record(
             m_e_3d,
@@ -1115,15 +1447,113 @@ def build_fsmol_stereo_cliff(
 
         counts_by_rel[sp][p["stereo_relation"]] += 1
 
-        # Emit BOTH ordered directions (eutomer=A, distomer=B) and (distomer=A, eutomer=B)
-        # so the task is strictly 50/50 balanced and swap/mirror consistency is exact!
+        # Attach up to `few_shot_k` disjoint support ligands from the SAME assay (strictly excluding
+        # ANY compound—including racemates/partial racemates—sharing the query pair's `non_iso`!).
+        sup_ids: List[str] = []
+        sup_lbls: List[int] = []
+        sup_pacts: List[Optional[float]] = []
+        if few_shot_k > 0 and assay_support_pool.get(p["assay_idx"]):
+            # Deduplicate pool_rows by s_cid cleanly
+            dedup_pool: Dict[int, Tuple[int, int, Optional[float]]] = {}
+            for s_cid, s_y, s_p in assay_support_pool[p["assay_idx"]]:
+                if s_cid not in dedup_pool:
+                    dedup_pool[s_cid] = (s_cid, s_y, s_p)
+            sup_pos: List[Tuple[int, int, Optional[float]]] = []
+            sup_neg: List[Tuple[int, int, Optional[float]]] = []
+            for s_cid, s_y, s_p in dedup_pool.values():
+                if s_cid in (cid_e, cid_d) or s_cid in sup_embed_failed:
+                    continue
+                if s_y == 1:
+                    sup_pos.append((s_cid, s_y, s_p))
+                else:
+                    sup_neg.append((s_cid, s_y, s_p))
+            s_key = lambda x: (
+                0 if x[0] in comp_parsed else 1,
+                deterministic_hash_key(f"sup:{p['assay_chembl_id']}:{cid_e}:{cid_d}:{x[0]}", seed),
+            )
+            sup_pos.sort(key=s_key)
+            sup_neg.sort(key=s_key)
+            # Interleave active/inactive candidates so we backfill cleanly on embed failures or same-non_iso rejects!
+            half_k = max(1, few_shot_k // 2)
+            ordered_cands: List[Tuple[int, int, Optional[float]]] = []
+            max_len_pn = max(len(sup_pos), len(sup_neg))
+            for k_i in range(max_len_pn):
+                if k_i < len(sup_pos):
+                    ordered_cands.append(sup_pos[k_i])
+                if k_i < len(sup_neg):
+                    ordered_cands.append(sup_neg[k_i])
+            pos_taken = 0
+            neg_taken = 0
+            fallback_cands: List[Tuple[int, int, Optional[float]]] = []
+
+            def _try_accept_support(s_cid: int, s_y: int, s_p: Optional[float]) -> bool:
+                ni_s = _get_cid_non_iso(s_cid)
+                if not ni_s or ni_s == p["non_iso"]:
+                    return False
+                # Namespace support mol_ids distinctly from fsmol_zeroshot to prevent cross-benchmark collisions!
+                s_mid = f"stereo_sup__cid_{s_cid:06d}"
+                if s_mid not in seen_mol_ids:
+                    res_s = _embed_fsmol_compound_worker((s_cid, smiles_arr[s_cid], max_heavy_atoms, seed, optimize_3d))
+                    if res_s is None:
+                        sup_embed_failed.add(s_cid)
+                        return False
+                    _, rec_s, cmeta_s = res_s
+                    cid_to_non_iso[s_cid] = cmeta_s["non_iso"]
+                    if cmeta_s["non_iso"] == p["non_iso"]:
+                        return False
+                    rec_s["mol_id"] = s_mid
+                    rec_s["benchmark"] = "fsmol_stereo_cliff"
+                    rec_s["group_id"] = gid
+                    rec_s["split"] = sp
+                    seen_mol_ids.add(s_mid)
+                    molecules.append(rec_s)
+                sup_ids.append(s_mid)
+                sup_lbls.append(int(s_y))
+                sup_pacts.append(round(float(s_p), 3) if s_p is not None else None)
+                return True
+
+            for cand in ordered_cands:
+                if len(sup_ids) >= few_shot_k:
+                    break
+                scid, sy, sp_v = cand
+                if sy == 1 and pos_taken >= half_k:
+                    fallback_cands.append(cand)
+                    continue
+                if sy == 0 and neg_taken >= (few_shot_k - half_k):
+                    fallback_cands.append(cand)
+                    continue
+                if _try_accept_support(scid, sy, sp_v):
+                    if sy == 1:
+                        pos_taken += 1
+                    else:
+                        neg_taken += 1
+            for scid, sy, sp_v in fallback_cands:
+                if len(sup_ids) >= few_shot_k:
+                    break
+                _try_accept_support(scid, sy, sp_v)
+
+        dp_raw = p["delta_pact"]
+        dp_pos = round(+abs(float(dp_raw)), 5) if dp_raw is not None else None
+        dp_neg = round(-abs(float(dp_raw)), 5) if dp_raw is not None else None
         orderings = (
-            ("ab", mid_e, mid_d, 1, "A", +abs(p["delta_pact"])),
-            ("ba", mid_d, mid_e, 0, "B", -abs(p["delta_pact"])),
+            ("ab", mid_e, mid_d, 1, "A", dp_pos),
+            ("ba", mid_d, mid_e, 0, "B", dp_neg),
         )
+        # Note: support text summary is formatted dynamically into Span 1 inside QuantumMolDataset
+        # so `assay_shuffle` shuffles assay text, ESM-2, 3D supports, AND support text atomically!
         for tag_ord, m_a, m_b, y_val, ans_txt, signed_dp in orderings:
             tid = f"task__{pair_id}__{tag_ord}"
             partner_tid = f"task__{pair_id}__{'ba' if tag_ord == 'ab' else 'ab'}"
+            q_ws = (
+                f"Stereoisomers A and B share identical 2D connectivity (non-isomeric SMILES: {p['non_iso']}) "
+                f"but differ in 3D stereochemistry ({p['stereo_relation']} pair). "
+                f"Which stereoisomer (A or B) is the active eutomer in this assay? Answer A or B."
+            )
+            q_bl = (
+                f"Stereoisomers A and B share identical 2D connectivity and differ only in 3D stereochemistry "
+                f"({p['stereo_relation']} pair). Based on their 3D quantum/chiral embeddings, the support ligands, "
+                f"and the assay description, which stereoisomer (A or B) is the active eutomer? Answer A or B."
+            )
             tasks_by_split[sp].append(
                 {
                     "task_id": tid,
@@ -1133,18 +1563,10 @@ def build_fsmol_stereo_cliff(
                     "task_type": "pair_cls",
                     "mol_ids": [m_a, m_b],
                     "assay_text": p["assay_text"],
-                    "prompt_with_smiles": (
-                        f"Bioassay: {p['assay_text']}\n"
-                        f"Stereoisomers A and B share identical 2D connectivity (non-isomeric SMILES: {p['non_iso']}) "
-                        f"but differ in 3D stereochemistry ({p['stereo_relation']} pair). "
-                        f"Which stereoisomer (A or B) is the active eutomer in this assay? Answer A or B."
-                    ),
-                    "prompt_blind": (
-                        f"Bioassay: {p['assay_text']}\n"
-                        f"Stereoisomers A and B share identical 2D connectivity and differ only in 3D stereochemistry "
-                        f"({p['stereo_relation']} pair). Based on their 3D quantum/chiral embeddings and the assay description, "
-                        f"which stereoisomer (A or B) is the active eutomer? Answer A or B."
-                    ),
+                    "question_with_smiles": q_ws,
+                    "question_blind": q_bl,
+                    "prompt_with_smiles": f"Bioassay: {p['assay_text']}\n{q_ws}",
+                    "prompt_blind": f"Bioassay: {p['assay_text']}\n{q_bl}",
                     "target_value": int(y_val),
                     "target_text": ans_txt,
                     "metadata": {
@@ -1157,7 +1579,10 @@ def build_fsmol_stereo_cliff(
                         "assay_chembl_id": p["assay_chembl_id"],
                         "target_chembl_id": p["target_chembl_id"],
                         "non_isomeric_smiles": p["non_iso"],
-                        "delta_pact": round(float(signed_dp), 5),
+                        "delta_pact": signed_dp,
+                        "support_mol_ids": sup_ids,
+                        "support_labels": sup_lbls,
+                        "support_pacts": sup_pacts,
                     },
                 }
             )
@@ -1172,6 +1597,7 @@ def build_fsmol_stereo_cliff(
             "source_url": CLAMP_FSMOL_URL,
             "cv_fold": cv_fold,
             "n_folds": n_folds if cv_fold is not None else None,
+            "few_shot_k": int(few_shot_k),
             "exact_mirror_enantiomer_pairs": n_exact_mirror_built,
             "max_mirror_isometry_error_angstrom": round(max_mirror_iso_err, 8),
             "counts_by_relation": counts_by_rel,
@@ -1330,12 +1756,20 @@ def build_chidek_optical(
                 "task_type": "binary_cls",
                 "mol_ids": [e["mol_id"]],
                 "assay_text": "",
+                "question_with_smiles": (
+                    f"Predict the 589.3 nm optical rotation sign (+ dextrorotatory or - levorotatory) "
+                    f"of this chiral molecule (non-isomeric SMILES: {e['non_iso']}). Answer + or -."
+                ),
+                "question_blind": (
+                    "Predict the 589.3 nm optical rotation sign (+ dextrorotatory or - levorotatory) "
+                    "of the chiral molecule encoded by its 3D quantum/chiral embeddings. Answer + or -."
+                ),
                 "prompt_with_smiles": (
-                    f"Predict the experimental 589 nm optical rotation sign (+ dextrorotatory or - levorotatory) "
+                    f"Predict the 589.3 nm optical rotation sign (+ dextrorotatory or - levorotatory) "
                     f"of this chiral molecule (non-isomeric SMILES: {e['non_iso']}). Answer + or -."
                 ),
                 "prompt_blind": (
-                    "Predict the experimental 589 nm optical rotation sign (+ dextrorotatory or - levorotatory) "
+                    "Predict the 589.3 nm optical rotation sign (+ dextrorotatory or - levorotatory) "
                     "of the chiral molecule encoded by its 3D quantum/chiral embeddings. Answer + or -."
                 ),
                 "target_value": e["label_int"],
@@ -1358,7 +1792,7 @@ def build_chidek_optical(
         molecules,
         tasks_by_split,
         forbid_stereo_smiles=True,
-        extra_meta={"source_repo": CHIDEK_REPO_URL, "real_experimental_only": True},
+        extra_meta={"source_repo": CHIDEK_REPO_URL, "source_method": "TD-DFT CAM-B3LYP/6-31G** (hct_ecd_axial)"},
     )
 
 
@@ -1547,14 +1981,16 @@ def build_benchmarks(
     *,
     cache_dir: Optional[Path] = None,
     seed: int = 42,
-    max_train_assays: int = 300,
+    max_train_assays: int = 4938,
     max_val_assays: int = 40,
     max_test_assays: int = 157,
-    max_mols_per_train_assay: int = 32,
+    max_mols_per_train_assay: int = 16,
     max_mols_per_val_assay: int = 32,
-    max_mols_per_test_assay: int = 48,
+    max_mols_per_test_assay: int = 128,
     stereo_cv_fold: Optional[int] = None,
     max_train_stereo_pairs: int = 0,
+    few_shot_k: int = 4,
+    offline: bool = False,
     optimize_3d: bool = True,
 ) -> Dict[str, Any]:
     out_path = Path(out_dir)
@@ -1567,9 +2003,29 @@ def build_benchmarks(
     if "pharm_instruct" in resolved and "fsmol_stereo_cliff" in resolved:
         resolved = [b for b in resolved if b != "pharm_instruct"] + ["pharm_instruct"]
 
+    # Batch-resolve ChEMBL/UniProt target metadata once for all FS-Mol benchmarks
+    target_meta_map: Dict[str, Dict[str, Any]] = {}
+    if any(b in resolved for b in ("fsmol_zeroshot", "fsmol_stereo_cliff")):
+        _, assays_df, _ = _load_fsmol_tables(raw_cache)
+        all_tids = [str(x) for x in assays_df["target_chembl_id"].dropna().unique().tolist()]
+        tm_cache = raw_cache / "target_metadata.json"
+        drive_tm = out_path / "target_metadata.json"
+        # Seed ephemeral raw_cache from persistent Drive target_metadata.json so restarts skip REST API calls!
+        if not tm_cache.exists() and drive_tm.exists():
+            try:
+                shutil.copy2(drive_tm, tm_cache)
+            except Exception:
+                pass
+        target_meta_map = resolve_chembl_target_metadata(all_tids, tm_cache, offline=offline)
+        # Mirror non-empty resolved target_metadata.json into processed out_dir (never clobber Drive with `{}`!)
+        if tm_cache.exists() and target_meta_map:
+            shutil.copy2(tm_cache, drive_tm)
+
     manifest: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "seed": seed,
+        "targets_resolved": len(target_meta_map),
+        "targets_with_sequence": sum(1 for v in target_meta_map.values() if v.get("sequence")),
         "benchmarks": {},
     }
     for bm in resolved:
@@ -1585,6 +2041,7 @@ def build_benchmarks(
                 max_mols_per_val_assay=max_mols_per_val_assay,
                 max_mols_per_test_assay=max_mols_per_test_assay,
                 optimize_3d=optimize_3d,
+                target_meta_map=target_meta_map,
             )
         elif bm == "fsmol_stereo_cliff":
             meta = build_fsmol_stereo_cliff(
@@ -1593,7 +2050,9 @@ def build_benchmarks(
                 seed=seed,
                 cv_fold=stereo_cv_fold,
                 max_train_pairs=max_train_stereo_pairs,
+                few_shot_k=few_shot_k,
                 optimize_3d=optimize_3d,
+                target_meta_map=target_meta_map,
             )
         elif bm == "chidek_optical":
             meta = build_chidek_optical(out_path, raw_cache, seed=seed)
@@ -1657,14 +2116,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cache-dir", type=str, default=None)
     p.add_argument("--benchmarks", nargs="+", default=["all"])
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--max-train-assays", type=int, default=300)
+    p.add_argument("--max-train-assays", type=int, default=4938)
     p.add_argument("--max-val-assays", type=int, default=40)
     p.add_argument("--max-test-assays", type=int, default=157)
-    p.add_argument("--max-mols-per-train-assay", type=int, default=32)
+    p.add_argument("--max-mols-per-train-assay", type=int, default=16)
     p.add_argument("--max-mols-per-val-assay", type=int, default=32)
-    p.add_argument("--max-mols-per-test-assay", type=int, default=48)
+    p.add_argument("--max-mols-per-test-assay", type=int, default=128)
     p.add_argument("--stereo-cv-fold", type=int, default=None, help="Optional 0..4 assay-grouped 5-fold CV fold for fsmol_stereo_cliff.")
     p.add_argument("--max-train-stereo-pairs", type=int, default=0, help="Optional cap on train stereo cliff pairs (0 = all).")
+    p.add_argument("--few-shot-k", type=int, default=4, help="Disjoint in-assay support molecules per stereo cliff pair.")
+    p.add_argument("--offline", action="store_true", help="Skip live ChEMBL/UniProt target metadata resolution.")
     p.add_argument("--no-optimize-3d", action="store_true")
     p.add_argument("--self-test", action="store_true")
     return p
@@ -1689,6 +2150,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_mols_per_test_assay=args.max_mols_per_test_assay,
         stereo_cv_fold=args.stereo_cv_fold,
         max_train_stereo_pairs=args.max_train_stereo_pairs,
+        few_shot_k=args.few_shot_k,
+        offline=args.offline,
         optimize_3d=not args.no_optimize_3d,
     )
     return 0
