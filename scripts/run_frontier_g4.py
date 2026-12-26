@@ -31,6 +31,9 @@ BACKBONE_ALIASES: Dict[str, str] = {
     "qwen3.8": "Qwen/Qwen3.8-27B",
     "qwen3.5-27b": "Qwen/Qwen3.5-27B",
     "qwen3.5-9b": "Qwen/Qwen3.5-9B",
+    "qwen3.5-8b": "Qwen/Qwen3.5-9B",  # Qwen3.5's 8B-class dense model is Qwen3.5-9B
+    "qwen3.5-4b": "Qwen/Qwen3.5-4B",
+    "qwen3.5-2b": "Qwen/Qwen3.5-2B",
     "qwen3-4b": "Qwen/Qwen3-4B-Instruct-2507",
 }
 
@@ -75,6 +78,28 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     ],
                     dry_run=args.dry_run,
                 )
+
+    # 0B. Offline Teacher Distillation Cache Export (run ONCE for any number of compact students!)
+    resolved_distill_targets: Optional[Path] = Path(args.distill_targets) if args.distill_targets else None
+    if args.teacher_checkpoint:
+        if resolved_distill_targets is None:
+            t_slug = str(args.teacher_checkpoint).rstrip("/").split("/")[-1].replace(".pt", "").replace(".", "_")
+            base_dir = Path(args.cache_dir) if args.cache_dir else out_root
+            resolved_distill_targets = base_dir / f"teacher_targets_{t_slug}.pt"
+        distill_cmd = [
+            py, "-m", "quvis_pharm.distill",
+            "--teacher-checkpoint", str(args.teacher_checkpoint),
+            "--data-dir", str(args.data_dir),
+            "--out", str(resolved_distill_targets),
+            "--benchmarks", *benchmarks,
+            "--batch-size", str(args.eval_batch_size),
+            "--max-seq-len", str(args.max_seq_len),
+            "--seed", str(seeds[0]),
+            "--dtype", "bf16",
+        ]
+        if args.cache_dir:
+            distill_cmd.extend(["--cache-dir", str(args.cache_dir)])
+        _run_cmd(distill_cmd, dry_run=args.dry_run)
 
     for seed in seeds:
         for arm in arms:
@@ -152,6 +177,15 @@ def run_pipeline(args: argparse.Namespace) -> None:
                         cmd2.extend(["--resume-training", str(s2_latest)])
                     elif 1 in stages and stage1_ckpt is not None:
                         cmd2.extend(["--init-packer-from", str(stage1_ckpt)])
+                    elif args.init_packer_from_teacher and args.teacher_checkpoint:
+                        cmd2.extend(["--init-packer-from", str(args.teacher_checkpoint)])
+                    if resolved_distill_targets is not None:
+                        cmd2.extend([
+                            "--distill-targets", str(resolved_distill_targets),
+                            "--distill-weight", str(args.distill_weight),
+                            "--distill-repr-weight", str(args.distill_repr_weight),
+                            "--distill-temp", str(args.distill_temp),
+                        ])
                     _run_cmd(cmd2, dry_run=args.dry_run)
                 stage2_ckpt = existing_s2
                 final_ckpt = stage2_ckpt
@@ -341,6 +375,12 @@ def main() -> int:
     p.add_argument("--grpo-lr", type=float, default=1e-5)
     p.add_argument("--grpo-llm-lr", type=float, default=3e-6)
     p.add_argument("--infonce-weight", type=float, default=0.50)
+    p.add_argument("--teacher-checkpoint", type=str, default=None, help="Teacher .pt path, run dir, or HF repo ID for student distillation.")
+    p.add_argument("--distill-targets", type=str, default=None, help="Optional path to pre-exported teacher_targets.pt.")
+    p.add_argument("--distill-weight", type=float, default=0.50)
+    p.add_argument("--distill-repr-weight", type=float, default=0.25)
+    p.add_argument("--distill-temp", type=float, default=2.0)
+    p.add_argument("--init-packer-from-teacher", action="store_true", help="Warm-start student ChemFeaturePacker from teacher checkpoint.")
     p.add_argument("--counterfactual-weight", type=float, default=0.25)
     p.add_argument("--cf-every", type=int, default=4)
     p.add_argument("--grpo-group-size", type=int, default=4)

@@ -1827,12 +1827,47 @@ def train_main(args: argparse.Namespace) -> Path:
     model = QuantumVisionLLM(cfg).to(device)
 
     if args.init_packer_from:
-        init_ckpt = torch.load(args.init_packer_from, map_location="cpu", weights_only=False)
+        from quvis_pharm.distill import resolve_checkpoint_path
+
+        init_path = resolve_checkpoint_path(args.init_packer_from, cache_dir=args.cache_dir)
+        init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
+        cur_sd = model.state_dict()
         packer_state = {
-            k: v for k, v in (init_ckpt.get("model_state") or {}).items() if k.startswith("packer.")
+            k: v
+            for k, v in (init_ckpt.get("model_state") or {}).items()
+            if k.startswith("packer.") and k in cur_sd and tuple(cur_sd[k].shape) == tuple(v.shape)
         }
         missing, unexpected = model.load_state_dict(packer_state, strict=False)
-        logger.info("Initialized packer from %s (%d tensors loaded, %d unexpected).", args.init_packer_from, len(packer_state), len(unexpected))
+        logger.info(
+            "Initialized packer from %s (%d/%d shape-matched tensors loaded, %d unexpected).",
+            init_path,
+            len(packer_state),
+            sum(1 for k in (init_ckpt.get("model_state") or {}) if k.startswith("packer.")),
+            len(unexpected),
+        )
+
+    teacher_targets_map: Optional[Dict[str, Dict[str, Any]]] = None
+    distill_meta: Optional[Dict[str, Any]] = None
+    if getattr(args, "distill_targets", None):
+        dt_path = Path(args.distill_targets)
+        if not dt_path.exists():
+            raise FileNotFoundError(f"Distillation target cache not found: {dt_path}")
+        dt_blob = torch.load(dt_path, map_location="cpu", weights_only=False)
+        if not isinstance(dt_blob, dict) or not isinstance(dt_blob.get("targets"), dict):
+            raise RuntimeError(f"Invalid teacher target cache format: {dt_path}")
+        distill_meta = dt_blob.get("meta") if isinstance(dt_blob.get("meta"), dict) else {}
+        if distill_meta.get("split") not in (None, "train"):
+            raise RuntimeError(f"Refusing non-train distillation cache (split={distill_meta.get('split')})!")
+        teacher_targets_map = dt_blob["targets"]
+        logger.info(
+            "Loaded %d offline teacher distillation targets from %s (teacher=%s, w_kl=%.2f, w_repr=%.2f, T=%.1f).",
+            len(teacher_targets_map),
+            dt_path,
+            distill_meta.get("teacher_llm_name", "?"),
+            float(args.distill_weight),
+            float(args.distill_repr_weight),
+            float(args.distill_temp),
+        )
 
     if args.resume:
         res_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -1850,6 +1885,18 @@ def train_main(args: argparse.Namespace) -> Path:
             "benchmarks": benchmarks,
             "seed": args.seed,
             "max_steps": args.max_steps,
+            "distillation": (
+                {
+                    "distill_targets": str(args.distill_targets),
+                    "distill_weight": float(args.distill_weight),
+                    "distill_repr_weight": float(args.distill_repr_weight),
+                    "distill_temp": float(args.distill_temp),
+                    "init_packer_from": str(args.init_packer_from) if args.init_packer_from else None,
+                    "teacher_meta": distill_meta,
+                }
+                if teacher_targets_map is not None
+                else None
+            ),
             "model_config": cfg.to_dict(),
         },
     )
@@ -2020,6 +2067,7 @@ def train_main(args: argparse.Namespace) -> Path:
         step_loss_val = 0.0
         step_cf_val = 0.0
         step_nce_val = 0.0
+        step_kd_val = 0.0
         cf_tick = step // max(1, args.cf_every)
         # Rotate which micro-batch gets MolPO so every benchmark gets equal counterfactual coverage
         cf_micro_slot = max(cf_tick - 1, 0) % grad_accum
@@ -2091,6 +2139,31 @@ def train_main(args: argparse.Namespace) -> Path:
                         loss_pass1 = loss_pass1 + (float(args.infonce_weight) * nce_loss) / float(grad_accum)
                         infonce_queue.enqueue(fs_pred["z_assay"], fs_pred["z_chem"], fs_aids, fs_y)
 
+                # Offline Teacher-to-Student Distillation (KL soft logits + 256-d cross-modal repr alignment!)
+                if (
+                    teacher_targets_map is not None
+                    and (float(args.distill_weight) > 0.0 or float(args.distill_repr_weight) > 0.0)
+                    and loss_pass1 is not None
+                ):
+                    from quvis_pharm.distill import compute_distillation_loss
+
+                    d_kl, d_repr = compute_distillation_loss(
+                        out["preds_by_benchmark"],
+                        batch,
+                        teacher_targets_map,
+                        temperature=float(args.distill_temp),
+                        device=device,
+                    )
+                    kd_total: Optional[torch.Tensor] = None
+                    if d_kl is not None and torch.isfinite(d_kl) and float(args.distill_weight) > 0.0:
+                        kd_total = float(args.distill_weight) * d_kl
+                    if d_repr is not None and torch.isfinite(d_repr) and float(args.distill_repr_weight) > 0.0:
+                        term_r = float(args.distill_repr_weight) * d_repr
+                        kd_total = term_r if kd_total is None else (kd_total + term_r)
+                    if kd_total is not None and torch.isfinite(kd_total):
+                        step_kd_val += float(kd_total.detach().item()) / float(grad_accum)
+                        loss_pass1 = loss_pass1 + kd_total / float(grad_accum)
+
                 if do_cf_now and s_cf_detached is not None and loss_pass1 is not None:
                     # MolPO fires on 1 of grad_accum micro-batches every cf_every steps -> use full weight
                     # (no double-division by grad_accum!) so effective step-averaged MolPO ratio stays ~0.06-0.25!
@@ -2146,9 +2219,10 @@ def train_main(args: argparse.Namespace) -> Path:
         sched.step()
 
         if step % max(1, args.log_every) == 0 or step == args.max_steps:
+            kd_str = f" kd={step_kd_val:.4f}" if teacher_targets_map is not None else ""
             logger.info(
-                "[Stage%d step %d/%d | %.1fs] loss=%.4f nce=%.4f cf=%.4f lr=%.2e",
-                stage, step, args.max_steps, time.time() - t0, step_loss_val, step_nce_val, step_cf_val, opt.param_groups[0]["lr"],
+                "[Stage%d step %d/%d | %.1fs] loss=%.4f nce=%.4f cf=%.4f%s lr=%.2e",
+                stage, step, args.max_steps, time.time() - t0, step_loss_val, step_nce_val, step_cf_val, kd_str, opt.param_groups[0]["lr"],
             )
         if step % max(1, args.eval_every) == 0 or step == args.max_steps:
             val_m = evaluate_validation_score(
@@ -2196,6 +2270,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lm-loss-weight", type=float, default=0.4)
     p.add_argument("--infonce-weight", type=float, default=0.50)
     p.add_argument("--infonce-queue-size", type=int, default=256)
+    p.add_argument("--distill-targets", type=str, default=None, help="Path to offline teacher_targets.pt for student distillation.")
+    p.add_argument("--distill-weight", type=float, default=0.50, help="Weight on temperature-scaled teacher KL + regression distillation.")
+    p.add_argument("--distill-repr-weight", type=float, default=0.25, help="Weight on 256-d cross-modal (z_assay, z_chem) distillation.")
+    p.add_argument("--distill-temp", type=float, default=2.0, help="Temperature T for binary KL soft-logit distillation.")
     p.add_argument("--counterfactual-weight", type=float, default=0.25)
     p.add_argument("--cf-every", type=int, default=4)
     p.add_argument("--grpo-group-size", type=int, default=4)

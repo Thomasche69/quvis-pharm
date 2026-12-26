@@ -1224,6 +1224,132 @@ def test_v3_rebuild_review_regressions() -> None:
     assert not _cache_entry_matches_mol(c_map, {"mol_id": "m_geo", "symbols": ["C", "N", "O", "F"], "coords": np.ones((4, 3), dtype=np.float32)})
 
 
+def test_v3_teacher_student_distillation_and_small_backbones() -> None:
+    from rdkit import Chem
+    from quvis_pharm.distill import (
+        compute_distillation_loss,
+        export_teacher_targets_from_model,
+        resolve_checkpoint_path,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        data_dir = Path(tmp) / "data"
+        out_dir = Path(tmp) / "runs"
+
+        # Build miniature train/val datasets across fsmol_zeroshot + fsmol_stereo_cliff + chidek_optical
+        mols_zs, mols_sc, mols_ck = [], [], []
+        tasks_zs = {"train": [], "val": [], "test": []}
+        tasks_sc = {"train": [], "val": [], "test": []}
+        tasks_ck = {"train": [], "val": [], "test": []}
+
+        pairs = [("C[C@H](O)F", "C[C@@H](O)F", "train"), ("C[C@H](N)Cl", "C[C@@H](N)Cl", "val")]
+        for idx, (sr, ss, sp) in enumerate(pairs):
+            mr = embed_3d_deterministic(Chem.MolFromSmiles(sr), seed=200 + idx)
+            assert mr is not None
+            ms = mirror_mol_z(mr)
+            ni = canonical_non_isomeric_smiles(mr)
+            aid = f"CHEMBL_KD{idx}"
+            mid_r, mid_s = f"kd_{idx}_r", f"kd_{idx}_s"
+            for mid, mobj, iso_s, y in ((mid_r, mr, canonical_isomeric_smiles(mr), 1), (mid_s, ms, canonical_isomeric_smiles(ms), 0)):
+                rec = extract_mol_record(
+                    mobj, mol_id=mid, benchmark="fsmol_zeroshot", group_id=f"assay::{aid}", split=sp,
+                    smiles=ni, canonical_smi=ni, isomeric_smi=iso_s,
+                )
+                mols_zs.append(rec)
+                mols_sc.append(dict(rec, benchmark="fsmol_stereo_cliff"))
+                mols_ck.append(dict(rec, benchmark="chidek_optical"))
+                tasks_zs[sp].append({
+                    "task_id": f"kdz_{idx}_{y}", "benchmark": "fsmol_zeroshot", "split": sp, "group_id": f"assay::{aid}",
+                    "mol_ids": [mid], "assay_text": f"Inhibition of kinase {aid}",
+                    "prompt_with_smiles": f"Bioassay: Inhibition of kinase {aid}\nSMILES: {ni}. Active or Inactive?",
+                    "prompt_blind": f"Bioassay: Inhibition of kinase {aid}\nActive or Inactive?",
+                    "target_value": y, "target_text": "Active" if y == 1 else "Inactive",
+                    "metadata": {"assay_chembl_id": aid, "non_isomeric_smiles": ni, "pact": 7.5 if y == 1 else 5.0},
+                })
+                tasks_ck[sp].append({
+                    "task_id": f"kdc_{idx}_{y}", "benchmark": "chidek_optical", "split": sp, "group_id": f"grp::{idx}",
+                    "mol_ids": [mid], "assay_text": "",
+                    "prompt_with_smiles": f"Optical rotation of {ni}. + or -?", "prompt_blind": "Optical rotation. + or -?",
+                    "target_value": y, "target_text": "+" if y == 1 else "-",
+                    "metadata": {"pair_id": f"ckp_{idx}", "non_isomeric_smiles": ni},
+                })
+            for tag_o, ma, mb, yv, at in (("ab", mid_r, mid_s, 1, "A"), ("ba", mid_s, mid_r, 0, "B")):
+                tasks_sc[sp].append({
+                    "task_id": f"kds_{idx}_{tag_o}", "benchmark": "fsmol_stereo_cliff", "split": sp, "group_id": f"assay::{aid}",
+                    "mol_ids": [ma, mb], "assay_text": f"Chiral kinase {aid}",
+                    "prompt_with_smiles": f"Bioassay: Chiral kinase {aid}\nSMILES: {ni}. A or B?",
+                    "prompt_blind": f"Bioassay: Chiral kinase {aid}\nA or B?",
+                    "target_value": yv, "target_text": at,
+                    "metadata": {"pair_id": f"scp_{idx}", "subset": "enantiomer", "assay_chembl_id": aid, "non_isomeric_smiles": ni, "delta_pact": 2.0 if yv == 1 else -2.0},
+                })
+
+        write_benchmark_bundle(data_dir, "fsmol_zeroshot", mols_zs, tasks_zs, forbid_stereo_smiles=True)
+        write_benchmark_bundle(data_dir, "fsmol_stereo_cliff", mols_sc, tasks_sc, forbid_stereo_smiles=True)
+        write_benchmark_bundle(data_dir, "chidek_optical", mols_ck, tasks_ck, forbid_stereo_smiles=True)
+
+        # 1. Export train-only teacher soft targets & verify exact swap + mirror symmetry
+        cache = FeatureCacheStore()
+        bms = ["fsmol_zeroshot", "fsmol_stereo_cliff", "chidek_optical"]
+        cache.load_molecules_jsonl(data_dir, bms)
+        fdims = cache.infer_feature_dims()
+        cfg_t = ModelConfig(mode="fast_probe", arm="mace_chiral", d_level=32, probe_dim=32, probe_layers=1, probe_heads=4, feature_dims=fdims)
+        teacher = QuantumVisionLLM(cfg_t).eval()
+        teacher_ckpt = out_dir / "teacher" / "state" / "best.pt"
+        atomic_torch_save(teacher_ckpt, {"stage": 1, "seed": 42, "model_config": cfg_t.to_dict(), "model_state": teacher.trainable_state_dict()})
+        assert resolve_checkpoint_path(out_dir / "teacher") == teacher_ckpt
+
+        targets_pt = out_dir / "teacher_targets.pt"
+        exported = export_teacher_targets_from_model(
+            teacher, data_dir=data_dir, cache=cache, out_path=targets_pt, benchmarks=bms,
+            batch_size=4, max_seq_len=128, teacher_source=str(teacher_ckpt),
+        )
+        tgts = exported["targets"]
+        # Zero leakage: ONLY train task_ids exported (never val!)
+        assert "kdz_0_1" in tgts and "kdz_1_1" not in tgts
+        assert "z_assay" in tgts["kdz_0_1"] and "z_chem" in tgts["kdz_0_1"]
+        # Exact pair-swap antisymmetry on fsmol_stereo_cliff exported logits & delta_pact
+        assert abs(tgts["kds_0_ab"]["logit"] + tgts["kds_0_ba"]["logit"]) < 1e-6
+        assert abs(tgts["kds_0_ab"]["delta_pact"] + tgts["kds_0_ba"]["delta_pact"]) < 1e-6
+        # Exact mirror-symmetrized 0o soft logit on chidek_optical
+        assert abs(tgts["kdc_0_1"]["logit"] + tgts["kdc_0_0"]["logit"]) < 1e-5
+
+        # 2. Verify compute_distillation_loss math (exact 0 KL at match, positive gradients, error downweighting)
+        s_log = torch.tensor([1.5, -1.5], requires_grad=True)
+        s_za = torch.nn.functional.normalize(torch.randn(2, 32), dim=-1).requires_grad_(True)
+        s_zc = torch.nn.functional.normalize(torch.randn(2, 32), dim=-1).requires_grad_(True)
+        fake_batch = {
+            "task_ids": ["t_match", "t_wrong"],
+            "targets": {"y_cls": torch.tensor([1.0, 0.0]), "y_cls_mask": torch.ones(2, dtype=torch.bool)},
+        }
+        fake_tgts = {
+            "t_match": {"logit": 1.5, "z_assay": s_za[0].detach().clone(), "z_chem": s_zc[0].detach().clone()},
+            "t_wrong": {"logit": -1.5, "z_assay": -s_za[1].detach().clone(), "z_chem": -s_zc[1].detach().clone()},
+        }
+        kl_l, repr_l = compute_distillation_loss(
+            {"fsmol_zeroshot": {"indices": [0, 1], "logits": s_log, "z_assay": s_za, "z_chem": s_zc}},
+            fake_batch, fake_tgts, temperature=2.0, device=torch.device("cpu"),
+        )
+        assert kl_l is not None and abs(float(kl_l.item())) < 1e-5, f"Matched logits must yield ~0 KL, got {kl_l}"
+        assert repr_l is not None and float(repr_l.item()) > 0.5
+        (kl_l + repr_l).backward()
+        assert s_za.grad is not None and s_za.grad.abs().sum().item() > 0.0
+
+        # 3. Live distilled training run via train_main with --distill-targets + --init-packer-from!
+        s_args = build_train_arg_parser().parse_args([
+            "--stage", "1", "--arm", "mace_chiral", "--benchmarks", "fsmol_zeroshot", "fsmol_stereo_cliff",
+            "--data-dir", str(data_dir), "--out-dir", str(out_dir / "student"),
+            "--init-packer-from", str(teacher_ckpt),
+            "--distill-targets", str(targets_pt),
+            "--distill-weight", "0.5", "--distill-repr-weight", "0.25", "--distill-temp", "2.0",
+            "--max-steps", "2", "--batch-size", "2", "--grad-accum", "1", "--eval-every", "2",
+            "--device", "cpu", "--dtype", "fp32",
+        ])
+        st_best = train_main(s_args)
+        assert st_best.exists() and (out_dir / "student" / "completed.json").exists()
+        st_cfg = json.loads((out_dir / "student" / "config.json").read_text(encoding="utf-8"))
+        assert st_cfg["distillation"] is not None and st_cfg["distillation"]["distill_weight"] == 0.5
+
+
 if __name__ == "__main__":
     tests = [
         test_chiral_se3_exact_so3_and_parity,
@@ -1244,6 +1370,7 @@ if __name__ == "__main__":
         test_v3_e3nn_l2_so3_covariance_packer_parity_and_dipole_chiral,
         test_v3_infonce_queue_assay_shuffle_and_support_stereo_antisymmetry,
         test_v3_rebuild_review_regressions,
+        test_v3_teacher_student_distillation_and_small_backbones,
     ]
     for fn in tests:
         print(f"[RUN] {fn.__name__} ...", end=" ", flush=True)
