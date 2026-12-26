@@ -1314,25 +1314,29 @@ def test_v3_teacher_student_distillation_and_small_backbones() -> None:
         assert abs(tgts["kdc_0_1"]["logit"] + tgts["kdc_0_0"]["logit"]) < 1e-5
 
         # 2. Verify compute_distillation_loss math (exact 0 KL at match, positive gradients, error downweighting)
+        torch.manual_seed(123)
         s_log = torch.tensor([1.5, -1.5], requires_grad=True)
         s_za = torch.nn.functional.normalize(torch.randn(2, 32), dim=-1).requires_grad_(True)
         s_zc = torch.nn.functional.normalize(torch.randn(2, 32), dim=-1).requires_grad_(True)
+        # Use a non-collinear target vector for row 1 so cosine gradient is strictly O(1) (at theta=0 or pi, d(cos)/du == 0!)
+        t_za_1 = torch.nn.functional.normalize(torch.roll(s_za[1].detach(), shifts=1), dim=-1)
+        t_zc_1 = torch.nn.functional.normalize(torch.roll(s_zc[1].detach(), shifts=1), dim=-1)
         fake_batch = {
             "task_ids": ["t_match", "t_wrong"],
             "targets": {"y_cls": torch.tensor([1.0, 0.0]), "y_cls_mask": torch.ones(2, dtype=torch.bool)},
         }
         fake_tgts = {
             "t_match": {"logit": 1.5, "z_assay": s_za[0].detach().clone(), "z_chem": s_zc[0].detach().clone()},
-            "t_wrong": {"logit": -1.5, "z_assay": -s_za[1].detach().clone(), "z_chem": -s_zc[1].detach().clone()},
+            "t_wrong": {"logit": -1.5, "z_assay": t_za_1, "z_chem": t_zc_1},
         }
         kl_l, repr_l = compute_distillation_loss(
             {"fsmol_zeroshot": {"indices": [0, 1], "logits": s_log, "z_assay": s_za, "z_chem": s_zc}},
             fake_batch, fake_tgts, temperature=2.0, device=torch.device("cpu"),
         )
         assert kl_l is not None and abs(float(kl_l.item())) < 1e-5, f"Matched logits must yield ~0 KL, got {kl_l}"
-        assert repr_l is not None and float(repr_l.item()) > 0.5
+        assert repr_l is not None and float(repr_l.item()) > 0.1
         (kl_l + repr_l).backward()
-        assert s_za.grad is not None and s_za.grad.abs().sum().item() > 0.0
+        assert s_za.grad is not None and s_za.grad.abs().sum().item() > 1e-3
 
         # 3. Live distilled training run via train_main with --distill-targets + --init-packer-from!
         s_args = build_train_arg_parser().parse_args([
