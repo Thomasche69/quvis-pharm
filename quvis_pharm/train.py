@@ -113,7 +113,7 @@ def safe_auroc(y_true: Sequence[float], y_score: Sequence[float]) -> float:
 def safe_delta_auprc(y_true: Sequence[float], y_score: Sequence[float]) -> float:
     yt = np.asarray(y_true, dtype=np.float64)
     ys = np.asarray(y_score, dtype=np.float64)
-    if len(yt) < 2 or len(np.unique(yt)) < 2:
+    if len(yt) < 2 or len(np.unique(yt)) < 2 or float(np.ptp(ys)) <= 1e-12:
         return 0.0
     try:
         ap = float(average_precision_score(yt, ys))
@@ -160,8 +160,8 @@ def _needed_encoders_for_arm(arm: str) -> Tuple[str, ...]:
         return ("mace",)
     if arm == "electronic_only":
         return ("aimnet2", "pet_rho")
-    # quantum_vision fuses MACE + AIMNet2 + optional PET-rho (never loads unused unimol2)
-    return ("mace", "aimnet2", "pet_rho")
+    # v2 quantum_vision fuses MACE (SE(3) chiral) + AIMNet2 (elec) + Uni-Mol2 (209M-drug 3D scaffolds) + optional PET-rho
+    return ("mace", "aimnet2", "unimol2", "pet_rho")
 
 
 def _file_matches_encoder(fname: str, needed: Sequence[str]) -> bool:
@@ -638,9 +638,18 @@ class QuantumBatchCollator:
 
 
 class AssayAwareBalancedBatchSampler(Sampler[List[int]]):
-    """Yields benchmark-pure batches; for `fsmol_zeroshot`, packs active+inactive molecules
-    from the same assay into each batch so within-assay ΔAUPRC ranking loss activates every step!
+    """Yields benchmark-pure batches with pharmacology-weighted sampling (60% fsmol_zeroshot,
+    25% fsmol_stereo_cliff, 15% chidek_optical). For `fsmol_zeroshot`, packs up to 4 actives
+    + 4 inactives from the SAME ChEMBL assay per batch (up to 16 within-assay ΔAUPRC ranking
+    pairs per micro-batch instead of 2!).
     """
+
+    DEFAULT_BM_WEIGHTS: Dict[str, float] = {
+        "fsmol_zeroshot": 0.60,
+        "fsmol_stereo_cliff": 0.25,
+        "chidek_optical": 0.15,
+        "pharm_instruct": 0.10,
+    }
 
     def __init__(
         self,
@@ -648,6 +657,7 @@ class AssayAwareBalancedBatchSampler(Sampler[List[int]]):
         batch_size: int,
         num_batches: int,
         seed: int = 42,
+        benchmark_weights: Optional[Dict[str, float]] = None,
     ) -> None:
         self.batch_size = int(batch_size)
         self.num_batches = int(num_batches)
@@ -670,6 +680,23 @@ class AssayAwareBalancedBatchSampler(Sampler[List[int]]):
         self.valid_fsmol_assays = sorted(
             aid for aid in self.fsmol_by_assay_pos if self.fsmol_by_assay_neg.get(aid)
         )
+        w_map = benchmark_weights or self.DEFAULT_BM_WEIGHTS
+        raw_w = [max(float(w_map.get(bm, 0.25)), 1e-3) for bm in self.bms]
+        tot_w = sum(raw_w)
+        self.bm_probs = [w / tot_w for w in raw_w]
+
+        # Build deterministic weighted schedule cycle (exact proportions over every 20 batches)
+        cycle_len = 20
+        counts = [max(1, int(round(p * cycle_len))) for p in self.bm_probs]
+        sched: List[str] = []
+        # Interleave smoothly across benchmarks
+        rem = list(counts)
+        while sum(rem) > 0:
+            for i, bm in enumerate(self.bms):
+                if rem[i] > 0:
+                    sched.append(bm)
+                    rem[i] -= 1
+        self._bm_schedule = sched
 
     def __len__(self) -> int:
         return self.num_batches
@@ -677,15 +704,22 @@ class AssayAwareBalancedBatchSampler(Sampler[List[int]]):
     def __iter__(self):
         rng = random.Random(self.seed)
         for step in range(self.num_batches):
-            bm = self.bms[step % len(self.bms)]
+            bm = self._bm_schedule[step % len(self._bm_schedule)]
             if bm == "fsmol_zeroshot" and self.valid_fsmol_assays and self.batch_size >= 4:
                 batch: List[int] = []
-                # Pack 2 molecules (1 pos, 1 neg) per sampled assay so every batch has rich within-assay pairs
-                n_assays = max(1, self.batch_size // 2)
+                # Pack up to 8 molecules (4 pos + 4 neg) per assay -> 16 within-assay ranking pairs!
+                per_assay = min(self.batch_size, 8)
+                n_pos_per = max(1, per_assay // 2)
+                n_neg_per = max(1, per_assay - n_pos_per)
+                n_assays = max(1, self.batch_size // per_assay)
                 for _ in range(n_assays):
                     aid = rng.choice(self.valid_fsmol_assays)
-                    batch.append(rng.choice(self.fsmol_by_assay_pos[aid]))
-                    batch.append(rng.choice(self.fsmol_by_assay_neg[aid]))
+                    pos_pool = self.fsmol_by_assay_pos[aid]
+                    neg_pool = self.fsmol_by_assay_neg[aid]
+                    pos_pick = rng.sample(pos_pool, n_pos_per) if len(pos_pool) >= n_pos_per else [rng.choice(pos_pool) for _ in range(n_pos_per)]
+                    neg_pick = rng.sample(neg_pool, n_neg_per) if len(neg_pool) >= n_neg_per else [rng.choice(neg_pool) for _ in range(n_neg_per)]
+                    batch.extend(pos_pick)
+                    batch.extend(neg_pick)
                 while len(batch) < self.batch_size:
                     batch.append(rng.choice(self.by_bm[bm]))
                 yield batch[: self.batch_size]
@@ -707,7 +741,9 @@ def _choose_counterfactual_kwargs(batch: Dict[str, Any], step: int) -> Dict[str,
         # Strictly swap_pairs=True: exact opposite-label counterfactual for BOTH enantiomers
         # AND diastereomers! (mirror_flip on diastereomers maps (R,R;R,S)->(S,S;S,R) with unknown label.)
         return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": True}
-    return {"perturb_mode": "shuffle" if (step % 2 == 0) else "zero", "mirror_flip": False, "swap_pairs": False}
+    # For single-assay fsmol_zeroshot batches (4 pos + 4 neg from same assay), use pure zero/Gaussian
+    # negatives instead of within-batch shuffle (which would map active->active ~43% of the time!).
+    return {"perturb_mode": "zero" if (step % 2 == 0) else "random_gaussian", "mirror_flip": False, "swap_pairs": False}
 
 
 _ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.IGNORECASE | re.DOTALL)
@@ -1130,8 +1166,23 @@ def evaluate_validation_score(
 # Main 3-Stage Training Orchestrator
 # ---------------------------------------------------------------------------
 
+def _is_gate_param(name: str) -> bool:
+    low = name.lower()
+    return any(
+        tok in low
+        for tok in (
+            "gamma_attn",
+            "gamma_ffn",
+            "eta_",
+            "beta_aux",
+            "prefix_scale",
+            "bilinear_scale",
+        )
+    )
+
+
 def _is_no_weight_decay_param(name: str, param: nn.Parameter) -> bool:
-    if param.ndim <= 1:
+    if param.ndim <= 1 or _is_gate_param(name):
         return True
     low = name.lower()
     return any(
@@ -1139,11 +1190,7 @@ def _is_no_weight_decay_param(name: str, param: nn.Parameter) -> bool:
         for tok in (
             "bias",
             "norm",
-            "gamma_",
-            "eta_",
-            "beta_aux",
             "hc_stream_scale",
-            "prefix_scale",
             "log_vars",
             "slot_",
             "ext_token_bias",
@@ -1159,7 +1206,9 @@ def build_optimizer_and_scheduler(
     weight_decay: float,
     max_steps: int,
     packer_lr_scale: float = 1.0,
+    gate_lr_scale: float = 10.0,
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
+    gate_params: List[nn.Parameter] = []
     chem_decay: List[nn.Parameter] = []
     chem_nodecay: List[nn.Parameter] = []
     packer_decay: List[nn.Parameter] = []
@@ -1169,6 +1218,9 @@ def build_optimizer_and_scheduler(
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
+            continue
+        if _is_gate_param(name):
+            gate_params.append(p)
             continue
         no_wd = _is_no_weight_decay_param(name, p)
         if name.startswith("llm."):
@@ -1183,6 +1235,9 @@ def build_optimizer_and_scheduler(
         groups.append({"params": chem_decay, "lr": lr, "weight_decay": weight_decay})
     if chem_nodecay:
         groups.append({"params": chem_nodecay, "lr": lr, "weight_decay": 0.0})
+    if gate_params:
+        # 10x LR on scalar DeepStack / Pareto / bilinear gates so layers 7/19/31 open rapidly!
+        groups.append({"params": gate_params, "lr": lr * gate_lr_scale, "weight_decay": 0.0})
     if packer_decay:
         groups.append({"params": packer_decay, "lr": lr * packer_lr_scale, "weight_decay": weight_decay})
     if packer_nodecay:
@@ -1270,8 +1325,8 @@ def train_main(args: argparse.Namespace) -> Path:
         },
     )
 
-    # Protect pre-aligned Stage-1 packer weights from early random-bridge/head shock in Stage 2
-    packer_lr_scale = 0.15 if (stage == 2 and args.init_packer_from) else 1.0
+    # Allow pre-aligned Stage-1 packer to adapt actively to Qwen4 biomedical assay representations in Stage 2
+    packer_lr_scale = 0.60 if (stage == 2 and args.init_packer_from) else 1.0
     opt, sched = build_optimizer_and_scheduler(
         model,
         lr=args.lr,

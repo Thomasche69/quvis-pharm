@@ -57,6 +57,7 @@ from quvis_pharm.model import (
     compute_task_loss_per_sample,
 )
 from quvis_pharm.train import (
+    AssayAwareBalancedBatchSampler,
     FeatureCacheStore,
     _choose_counterfactual_kwargs,
     atomic_torch_save,
@@ -656,14 +657,14 @@ def test_p0_feature_cache_store_key_aliasing_and_no_clobber() -> None:
         pkt_uni = pk_uni([st_uni.get("m_001")], None, torch.device("cpu"))
         assert pkt_uni.global_summary is not None and pkt_uni.global_summary.abs().sum().item() > 0.0
 
-        # 2. quantum_vision MUST preserve mace_l0_final (128!), forces, AIMNet2 dipole, and skip unimol2!
+        # 2. v2 quantum_vision MUST preserve mace_l0_final (128!), forces, AIMNet2 dipole, AND unimol2 (512!) without clobbering!
         st_qv = FeatureCacheStore()
         st_qv.load_molecules_jsonl(d_data, ["chidek_optical"])
         st_qv.load_cache_dir(d_cache, ["chidek_optical"], arm="quantum_vision")
         fdims_qv = st_qv.infer_feature_dims()
         assert fdims_qv.has_mace_final and fdims_qv.mace_l0_final == 128
         assert fdims_qv.has_forces and fdims_qv.has_dipole
-        assert not fdims_qv.has_unimol, "quantum_vision should not load unused unimol2 cache"
+        assert fdims_qv.has_unimol and fdims_qv.unimol_atom == 512 and fdims_qv.unimol_mol == 512
         assert torch.allclose(st_qv.get("m_001")["dipole"], aim_dip), "pet_rho must not clobber AIMNet2 physical dipole"
 
 
@@ -768,18 +769,21 @@ def test_p0_live_multistep_molpo_training_and_optimizer_groups() -> None:
         best_ckpt = train_main(t_args)
         assert best_ckpt.exists()
 
-        # Verify optimizer puts gates / norms / log_vars into weight_decay=0.0 and scales packer LR
+        # Verify optimizer puts gates / norms / log_vars into weight_decay=0.0, gives 10x LR to gates, and scales packer LR
         cfg = ModelConfig(mode="fast_probe", arm="quantum_vision", d_level=32, probe_dim=32, probe_layers=1, probe_heads=4, feature_dims=_tiny_fdims())
         mdl = QuantumVisionLLM(cfg)
-        opt, _ = build_optimizer_and_scheduler(mdl, lr=3e-4, llm_lr=5e-5, weight_decay=1e-2, max_steps=10, packer_lr_scale=0.15)
+        opt, _ = build_optimizer_and_scheduler(mdl, lr=3e-4, llm_lr=5e-5, weight_decay=1e-2, max_steps=10, packer_lr_scale=0.60, gate_lr_scale=10.0)
         no_wd_ids = {id(p) for g in opt.param_groups if g["weight_decay"] == 0.0 for p in g["params"]}
         assert id(mdl.packer.eta_odd_pair) in no_wd_ids
         assert id(mdl.packer.beta_aux_levels) in no_wd_ids
         assert mdl.uncertainty_loss is not None
         for lp in mdl.uncertainty_loss.log_vars.values():
             assert id(lp) in no_wd_ids
-        packer_lrs = {g["lr"] for g in opt.param_groups for p in g["params"] if p is mdl.packer.eta_odd_pair}
-        assert packer_lrs == {3e-4 * 0.15}
+        gate_lrs = {g["lr"] for g in opt.param_groups for p in g["params"] if p is mdl.packer.eta_odd_pair}
+        assert gate_lrs == {3e-4 * 10.0}, f"Expected 10x gate LR, got {gate_lrs}"
+        packer_w = mdl.packer.proj_l0.net[1].weight
+        packer_lrs = {g["lr"] for g in opt.param_groups for p in g["params"] if p is packer_w}
+        assert packer_lrs == {3e-4 * 0.60}, f"Expected 0.60x packer LR, got {packer_lrs}"
 
 
 def test_p1_reward_monotonicity_diastereomer_cf_and_notebook_syntax() -> None:
@@ -818,6 +822,70 @@ def test_p1_reward_monotonicity_diastereomer_cf_and_notebook_syntax() -> None:
         ast.parse(src, filename=f"cell_{idx}.py")
 
 
+def test_v2_unimol2_fusion_bilinear_antisymmetry_tie_guard_and_sampler() -> None:
+    from quvis_pharm.model import ChemDeepStackBridge, TaskReadoutHeads
+
+    # 1. Constant-prediction tie guard: actives ordered before inactives MUST give exact 0.0 ΔAUPRC & 0.5 AUROC!
+    ordered_const = [
+        {"assay_chembl_id": "A1", "y_true": 1, "prob": 0.500000, "is_cliff": True},
+        {"assay_chembl_id": "A1", "y_true": 1, "prob": 0.500000, "is_cliff": True},
+        {"assay_chembl_id": "A1", "y_true": 0, "prob": 0.500000, "is_cliff": True},
+        {"assay_chembl_id": "A1", "y_true": 0, "prob": 0.500000, "is_cliff": True},
+    ]
+    mc = compute_fsmol_per_assay_metrics(ordered_const)
+    assert mc["delta_auprc"] == 0.0 and mc["auroc"] == 0.5 and mc["cliff_delta_auprc"] == 0.0
+
+    # 2. v2 quantum_vision Uni-Mol2 fusion preserves exact pair-swap antisymmetry & nonzero mirror signal
+    pk = ChemFeaturePacker(arm="quantum_vision", feature_dims=_tiny_fdims(), d_level=32).eval()
+    assert pk.use_unimol and pk.use_split_unimol_pareto and pk.eta_unimol is not None
+    m1 = _make_chiral_mol(seed=31)
+    m2 = _make_chiral_mol(seed=32)
+    p_ab = pk([m1], [m2], torch.device("cpu"), swap_pairs=False)
+    p_ba = pk([m1], [m2], torch.device("cpu"), swap_pairs=True)
+    assert (p_ab.ext_pair + p_ba.ext_pair).abs().max().item() < 1e-5
+    assert (p_ab.global_summary + p_ba.global_summary).abs().max().item() < 1e-5
+
+    # 3. Bilinear readout: zero-preserving when is_zeroed=True & strictly odd on stereo_cliff!
+    heads = TaskReadoutHeads(d_hidden=64, d_atom=32, dropout=0.0).eval()
+    h = torch.randn(4, 64)
+    c = torch.randn(4, 32)
+    out_z = heads.predict_benchmark("fsmol_zeroshot", h, chem_pooled=c, is_zeroed=True)["logits"]
+    out_none = heads.predict_benchmark("fsmol_zeroshot", h, chem_pooled=None, is_zeroed=False)["logits"]
+    assert torch.allclose(out_z, out_none, atol=1e-6), "Zeroed bilinear term must be exact 0.0"
+
+    sc_pos = heads.predict_benchmark("fsmol_stereo_cliff", h, chem_pooled=c, is_zeroed=False)["logits"]
+    sc_neg = heads.predict_benchmark("fsmol_stereo_cliff", h, chem_pooled=-c, is_zeroed=False)["logits"]
+    sc_base = heads.predict_benchmark("fsmol_stereo_cliff", h, chem_pooled=None, is_zeroed=False)["logits"]
+    # Bilinear deltas (sc_pos - sc_base) and (sc_neg - sc_base) MUST be exact negatives!
+    assert torch.allclose((sc_pos - sc_base) + (sc_neg - sc_base), torch.zeros(4), atol=1e-5)
+
+    # 4. Gently opened Chem-DeepStack gates
+    br = ChemDeepStackBridge(d_level=32, d_llm=64, num_tokens=4, d_attn=32, num_heads=4)
+    assert abs(float(br.injectors[0].gamma_attn.item()) - 0.10) < 1e-6
+    assert abs(float(br.injectors[0].gamma_ffn.item()) - 0.05) < 1e-6
+
+    # 5. AssayAwareBalancedBatchSampler: 60/25/15 proportions + 4 pos + 4 neg single-assay packing at bs=8
+    recs = []
+    for a in range(5):
+        for k in range(6):
+            recs.append({"benchmark": "fsmol_zeroshot", "target_value": 1, "metadata": {"assay_chembl_id": f"A{a}"}})
+            recs.append({"benchmark": "fsmol_zeroshot", "target_value": 0, "metadata": {"assay_chembl_id": f"A{a}"}})
+    for k in range(20):
+        recs.append({"benchmark": "fsmol_stereo_cliff", "target_value": k % 2, "metadata": {"assay_chembl_id": f"S{k}"}})
+        recs.append({"benchmark": "chidek_optical", "target_value": k % 2, "metadata": {}})
+    sampler = AssayAwareBalancedBatchSampler(recs, batch_size=8, num_batches=20, seed=42)
+    bm_counts: Dict[str, int] = {"fsmol_zeroshot": 0, "fsmol_stereo_cliff": 0, "chidek_optical": 0}
+    for batch_idx in sampler:
+        bm = recs[batch_idx[0]]["benchmark"]
+        bm_counts[bm] += 1
+        if bm == "fsmol_zeroshot":
+            aids = {recs[i]["metadata"]["assay_chembl_id"] for i in batch_idx}
+            ys = [recs[i]["target_value"] for i in batch_idx]
+            assert len(aids) == 1, f"Expected single-assay batch of 8, got assays={aids}"
+            assert sum(ys) == 4, f"Expected 4 pos + 4 neg (16 pairs), got {sum(ys)} pos"
+    assert bm_counts["fsmol_zeroshot"] == 12 and bm_counts["fsmol_stereo_cliff"] == 5 and bm_counts["chidek_optical"] == 3, bm_counts
+
+
 if __name__ == "__main__":
     tests = [
         test_chiral_se3_exact_so3_and_parity,
@@ -833,6 +901,7 @@ if __name__ == "__main__":
         test_p0_eta_odd_pair_init_and_no_phantom_rho,
         test_p0_live_multistep_molpo_training_and_optimizer_groups,
         test_p1_reward_monotonicity_diastereomer_cf_and_notebook_syntax,
+        test_v2_unimol2_fusion_bilinear_antisymmetry_tie_guard_and_sampler,
     ]
     for fn in tests:
         print(f"[RUN] {fn.__name__} ...", end=" ", flush=True)

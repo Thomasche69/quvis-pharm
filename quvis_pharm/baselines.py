@@ -163,18 +163,26 @@ def compute_fsmol_per_assay_metrics(instances: Sequence[Dict[str, Any]]) -> Dict
         ps = np.asarray([float(r["prob"]) for r in rows], dtype=np.float64)
         if len(np.unique(ys)) < 2:
             continue
-        ap = float(average_precision_score(ys, ps))
         base = float(np.mean(ys))
+        # Guard against tie-order inflation when all predictions in an assay are constant/zeroed
+        if float(np.ptp(ps)) <= 1e-12:
+            ap = base
+            auc = 0.5
+        else:
+            ap = float(average_precision_score(ys, ps))
+            auc = float(roc_auc_score(ys, ps))
         delta_auprcs.append(ap - base)
         auprcs.append(ap)
-        aurocs.append(float(roc_auc_score(ys, ps)))
+        aurocs.append(auc)
 
         cliff_rows = [r for r in rows if bool(r.get("is_cliff", False))]
         if len(cliff_rows) >= 2:
             c_ys = np.asarray([int(r["y_true"]) for r in cliff_rows], dtype=np.int64)
             c_ps = np.asarray([float(r["prob"]) for r in cliff_rows], dtype=np.float64)
             if len(np.unique(c_ys)) >= 2:
-                cliff_delta_auprcs.append(float(average_precision_score(c_ys, c_ps)) - float(np.mean(c_ys)))
+                c_base = float(np.mean(c_ys))
+                c_ap = c_base if float(np.ptp(c_ps)) <= 1e-12 else float(average_precision_score(c_ys, c_ps))
+                cliff_delta_auprcs.append(c_ap - c_base)
 
     all_y = np.asarray([int(r["y_true"]) for r in instances], dtype=np.int64)
     all_p = np.asarray([float(r["prob"]) for r in instances], dtype=np.float64)

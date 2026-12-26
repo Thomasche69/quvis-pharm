@@ -130,6 +130,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                         "--max-steps", str(args.max_steps_stage2),
                         "--batch-size", str(args.batch_size_stage2),
                         "--grad-accum", str(args.grad_accum),
+                        "--max-seq-len", str(args.max_seq_len),
                         "--counterfactual-weight", str(args.counterfactual_weight),
                         "--cf-every", str(args.cf_every),
                         "--eval-every", str(args.eval_every_stage2),
@@ -164,7 +165,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
                         "--out-dir", str(s3_dir),
                         "--seed", str(seed),
                         "--max-steps", str(args.max_steps_stage3),
-                        "--batch-size", str(max(1, args.batch_size_stage2 // 2)),
+                        "--batch-size", str(min(2, max(1, args.batch_size_stage2 // 2))),
+                        "--max-seq-len", str(args.max_seq_len),
                         "--grpo-group-size", str(args.grpo_group_size),
                         "--grpo-sft-anchor-weight", str(args.grpo_sft_anchor_weight),
                         "--eval-every", str(args.eval_every_stage3),
@@ -286,17 +288,18 @@ def main() -> int:
     p.add_argument("--data-dir", type=str, required=True)
     p.add_argument("--cache-dir", type=str, default=None)
     p.add_argument("--out-dir", type=str, required=True)
-    p.add_argument("--max-steps-stage1", type=int, default=600)
-    p.add_argument("--max-steps-stage2", type=int, default=1000)
+    p.add_argument("--max-steps-stage1", type=int, default=800)
+    p.add_argument("--max-steps-stage2", type=int, default=2000)
     p.add_argument("--max-steps-stage3", type=int, default=150)
-    p.add_argument("--eval-every-stage1", type=int, default=150)
-    p.add_argument("--eval-every-stage2", type=int, default=200)
+    p.add_argument("--eval-every-stage1", type=int, default=200)
+    p.add_argument("--eval-every-stage2", type=int, default=400)
     p.add_argument("--eval-every-stage3", type=int, default=50)
     p.add_argument("--batch-size-stage1", type=int, default=32)
-    p.add_argument("--batch-size-stage2", type=int, default=4)
+    p.add_argument("--batch-size-stage2", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=4)
+    p.add_argument("--max-seq-len", type=int, default=256)
     p.add_argument("--counterfactual-weight", type=float, default=0.25)
-    p.add_argument("--cf-every", type=int, default=2)
+    p.add_argument("--cf-every", type=int, default=4)
     p.add_argument("--grpo-group-size", type=int, default=4)
     p.add_argument("--grpo-sft-anchor-weight", type=float, default=0.30)
     p.add_argument("--run-clamp-baselines", action="store_true")

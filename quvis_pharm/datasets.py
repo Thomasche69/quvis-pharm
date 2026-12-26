@@ -54,7 +54,7 @@ import numpy as np
 
 logger = logging.getLogger("quvis_pharm.datasets")
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 # Live-verified ungated public URLs
 CLAMP_FSMOL_URL = "https://cloud.ml.jku.at/s/dCjrt9c4arbz6rF/download"
@@ -744,7 +744,10 @@ def build_fsmol_zeroshot(
                     take_pos.extend(rem[: mcap - len(take_pos) - len(take_neg)])
                 chosen = take_pos + take_neg
             else:
-                chosen = items
+                chosen = list(items)
+            # Deterministically shuffle within-assay order so actives never precede inactives
+            # (eliminates sklearn average_precision_score tie-order inflation on constant outputs!)
+            chosen.sort(key=lambda x: deterministic_hash_key(f"order:{sp}:{aid}:{x[0]}", seed))
             for cid, y, pact, is_cliff in chosen:
                 selected_rows[sp].append((aid, cid, y, pact, is_cliff))
 
