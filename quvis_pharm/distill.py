@@ -277,6 +277,7 @@ def export_teacher_targets(
                 isinstance(ex_meta, dict)
                 and isinstance(ex_tgts, dict)
                 and ex_meta.get("split") == "train"
+                and str(ex_meta.get("teacher_source") or "") == str(teacher_checkpoint)
                 and all(b in (ex_meta.get("counts_by_benchmark") or {}) for b in active_bms)
                 and len(ex_tgts) > 0
             ):

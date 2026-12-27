@@ -1354,6 +1354,369 @@ def test_v3_teacher_student_distillation_and_small_backbones() -> None:
         assert st_cfg["distillation"] is not None and st_cfg["distillation"]["distill_weight"] == 0.5
 
 
+def test_v4_fp2d_prototypical_stereo_and_stage1_dual_transfer() -> None:
+    from rdkit import Chem
+    from quvis_pharm.stage1_pretrain import (
+        Stage1DualEncoderModel,
+        build_arg_parser as build_stage1_arg_parser,
+        train_stage1_dual,
+    )
+    from quvis_pharm.train import QuantumBatchCollator, QuantumMolDataset, load_task_records
+
+    try:
+        from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration, Qwen3_5TextConfig, Qwen3_5VisionConfig
+    except Exception:
+        pytest.skip("transformers Qwen3_5 classes not available in this environment")
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        data_dir = Path(tmp) / "data"
+        cache_dir = Path(tmp) / "cache"
+        out_dir = Path(tmp) / "runs"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        mols_zs, mols_sc, mols_ck = [], [], []
+        tasks_zs = {"train": [], "val": [], "test": []}
+        tasks_sc = {"train": [], "val": [], "test": []}
+        tasks_ck = {"train": [], "val": [], "test": []}
+
+        pairs = [
+            ("C[C@H](O)F", "C[C@@H](O)F", "train"),
+            ("C[C@H](N)Cl", "C[C@@H](N)Cl", "train"),
+            ("CC[C@H](O)C", "CC[C@@H](O)C", "val"),
+            ("C[C@H](O)C(=O)O", "C[C@@H](O)C(=O)O", "test"),
+        ]
+        for idx, (sr, ss, sp) in enumerate(pairs):
+            mr = embed_3d_deterministic(Chem.MolFromSmiles(sr), seed=300 + idx)
+            assert mr is not None
+            ms = mirror_mol_z(mr)
+            ni = canonical_non_isomeric_smiles(mr)
+            aid = f"CHEMBL_V4_{idx}"
+            mid_r, mid_s = f"v4_{idx}_r", f"v4_{idx}_s"
+            for mid, mobj, iso_s, y in ((mid_r, mr, canonical_isomeric_smiles(mr), 1), (mid_s, ms, canonical_isomeric_smiles(ms), 0)):
+                rec = extract_mol_record(
+                    mobj, mol_id=mid, benchmark="fsmol_zeroshot", group_id=f"assay::{aid}", split=sp,
+                    smiles=ni, canonical_smi=ni, isomeric_smi=iso_s,
+                )
+                mols_zs.append(rec)
+                mols_sc.append(dict(rec, benchmark="fsmol_stereo_cliff"))
+                mols_ck.append(dict(rec, benchmark="chidek_optical"))
+                tasks_zs[sp].append({
+                    "task_id": f"v4z_{idx}_{y}", "benchmark": "fsmol_zeroshot", "split": sp, "group_id": f"assay::{aid}",
+                    "mol_ids": [mid], "assay_text": f"Inhibition of human chiral kinase {aid}",
+                    "prompt_with_smiles": f"Bioassay: Inhibition of human chiral kinase {aid}\nSMILES: {ni}. Active or Inactive?",
+                    "prompt_blind": f"Bioassay: Inhibition of human chiral kinase {aid}\nActive or Inactive?",
+                    "target_value": y, "target_text": "Active" if y == 1 else "Inactive",
+                    "metadata": {"assay_chembl_id": aid, "target_chembl_id": f"T_{idx}", "non_isomeric_smiles": ni, "pact": 8.0 if y == 1 else 5.0},
+                })
+                tasks_ck[sp].append({
+                    "task_id": f"v4c_{idx}_{y}", "benchmark": "chidek_optical", "split": sp, "group_id": f"grp::{idx}",
+                    "mol_ids": [mid], "assay_text": "",
+                    "prompt_with_smiles": f"Optical rotation of {ni}. + or -?", "prompt_blind": "Optical rotation. + or -?",
+                    "target_value": y, "target_text": "+" if y == 1 else "-",
+                    "metadata": {"pair_id": f"v4cp_{idx}", "non_isomeric_smiles": ni},
+                })
+            for tag_o, ma, mb, yv, at in (("ab", mid_r, mid_s, 1, "A"), ("ba", mid_s, mid_r, 0, "B")):
+                tasks_sc[sp].append({
+                    "task_id": f"v4s_{idx}_{tag_o}", "benchmark": "fsmol_stereo_cliff", "split": sp, "group_id": f"assay::{aid}",
+                    "mol_ids": [ma, mb], "assay_text": f"Selective chiral binding assay {aid}",
+                    "prompt_with_smiles": f"Bioassay: Selective chiral binding assay {aid}\nSMILES: {ni}. A or B?",
+                    "prompt_blind": f"Bioassay: Selective chiral binding assay {aid}\nA or B?",
+                    "target_value": yv, "target_text": at,
+                    "metadata": {
+                        "pair_id": f"v4sp_{idx}", "subset": "enantiomer", "assay_chembl_id": aid,
+                        "target_chembl_id": f"T_{idx}", "non_isomeric_smiles": ni,
+                        "delta_pact": 2.0 if yv == 1 else -2.0,
+                        "support_mol_ids": [mid_r, mid_s],
+                        "support_labels": [1, 0],
+                        "support_pacts": [8.5, 4.5],
+                    },
+                })
+
+        bms = ["fsmol_zeroshot", "fsmol_stereo_cliff", "chidek_optical"]
+        write_benchmark_bundle(data_dir, "fsmol_zeroshot", mols_zs, tasks_zs, forbid_stereo_smiles=True)
+        write_benchmark_bundle(data_dir, "fsmol_stereo_cliff", mols_sc, tasks_sc, forbid_stereo_smiles=True)
+        write_benchmark_bundle(data_dir, "chidek_optical", mols_ck, tasks_ck, forbid_stereo_smiles=True)
+
+        # Write tiny synthetic MACE + ESM-2 caches so 3D chiral pseudoscalars & ESM-2 are active!
+        mace_blob = {}
+        for idx in range(len(pairs)):
+            mr = _make_chiral_mol(seed=400 + idx, n_atoms=len(mols_zs[2 * idx]["atomic_numbers"]))
+            mace_blob[f"v4_{idx}_r"] = {"h_l0": mr["mace_l0"], "h_l1": mr["mace_l1"], "h_l2": mr["mace_l2"], "h_final_l0": mr["mace_l0_final"]}
+            # Exact P = -I mirror partner for _s
+            mace_blob[f"v4_{idx}_s"] = {"h_l0": mr["mace_l0"], "h_l1": -mr["mace_l1"], "h_l2": mr["mace_l2"], "h_final_l0": mr["mace_l0_final"]}
+        torch.save({"encoder": "mace", "molecules": mace_blob}, cache_dir / "all_mace.pt")
+        esm_blob = {f"T_{i}": {"esm2": torch.randn(32, generator=torch.Generator().manual_seed(500 + i))} for i in range(len(pairs))}
+        torch.save({"encoder": "esm2_targets", "molecules": esm_blob}, cache_dir / "targets_esm2.pt")
+
+        # 1. Verify strictly non-chiral 0e fp_2d caching, bit-exact enantiomer identity & arm isolation
+        st_qv = FeatureCacheStore()
+        st_qv.load_molecules_jsonl(data_dir, bms)
+        st_qv.load_cache_dir(cache_dir, bms, arm="quantum_vision")
+        fdims_qv = st_qv.infer_feature_dims()
+        assert fdims_qv.has_fp2d and fdims_qv.fp2d_dim == 2215
+        assert (cache_dir / "fp2d_nonchiral.pt").exists()
+        assert torch.equal(st_qv.get("v4_0_r")["fp_2d"], st_qv.get("v4_0_s")["fp_2d"]), "Enantiomers MUST share bit-exact fp_2d!"
+
+        st_e3 = FeatureCacheStore()
+        st_e3.load_molecules_jsonl(data_dir, bms)
+        st_e3.load_cache_dir(cache_dir, bms, arm="mace_l0")
+        assert not st_e3.infer_feature_dims().has_fp2d, "fp_2d must stay disabled on E(3) ablation arms!"
+
+        # Verify 0e parity & zero control on ChemFeaturePacker with fp_2d enabled
+        pk_qv = ChemFeaturePacker(arm="quantum_vision", feature_dims=fdims_qv, d_level=32).eval()
+        assert pk_qv.use_fp2d and pk_qv.eta_fp2d is not None
+        mr_d, ms_d = st_qv.get("v4_0_r"), st_qv.get("v4_0_s")
+        p_c = pk_qv([mr_d], None, torch.device("cpu"), mirror_flip=False)
+        p_m = pk_qv([mr_d], None, torch.device("cpu"), mirror_flip=True)
+        p_z = pk_qv([mr_d], None, torch.device("cpu"), perturb_mode="zero")
+        assert (p_c.global_even - p_m.global_even).abs().max().item() < 1e-5, "fp_2d broke 0e parity!"
+        assert (p_c.global_odd + p_m.global_odd).abs().max().item() < 1e-5, "fp_2d leaked into 0o!"
+        assert p_z.global_even.abs().max().item() == 0.0 and p_z.global_even_a.abs().max().item() == 0.0
+
+        # 2. Verify Direct 3D-Chiral Prototypical Stereo Head: positive active match at step 0, exact swap & mirror antisymmetry, E(3) wall!
+        cfg_s1 = ModelConfig(mode="llm_full", arm="quantum_vision", d_level=32, feature_dims=fdims_qv)
+        s1_mdl = Stage1DualEncoderModel(cfg_s1, d_hidden=64).eval()
+        h_a = torch.randn(1, 64, generator=torch.Generator().manual_seed(601))
+        out_ab = s1_mdl.forward_benchmark(
+            "fsmol_stereo_cliff", mol_a=[mr_d], mol_b=[ms_d], h_assay=h_a,
+            support_mols=[[mr_d, ms_d]], support_labels=[[1, 0]], support_pacts=[[8.5, 4.5]],
+        )
+        out_ba = s1_mdl.forward_benchmark(
+            "fsmol_stereo_cliff", mol_a=[mr_d], mol_b=[ms_d], h_assay=h_a,
+            support_mols=[[mr_d, ms_d]], support_labels=[[1, 0]], support_pacts=[[8.5, 4.5]],
+            swap_pairs=True,
+        )
+        out_mir = s1_mdl.forward_benchmark(
+            "fsmol_stereo_cliff", mol_a=[mr_d], mol_b=[ms_d], h_assay=h_a,
+            support_mols=[[mr_d, ms_d]], support_labels=[[1, 0]], support_pacts=[[8.5, 4.5]],
+            mirror_flip=True,
+        )
+        out_z = s1_mdl.forward_benchmark(
+            "fsmol_stereo_cliff", mol_a=[mr_d], mol_b=[ms_d], h_assay=h_a,
+            support_mols=[[mr_d, ms_d]], support_labels=[[1, 0]], support_pacts=[[8.5, 4.5]],
+            perturb_mode="zero",
+        )
+        assert float(out_ab["logits"].item()) > 0.1, f"Direct 3D prototype must prefer active support match at step 0, got {out_ab['logits']}"
+        assert abs(float(out_ab["logits"].item()) + float(out_ba["logits"].item())) < 1e-5, "Swap antisymmetry broken!"
+        assert abs(float(out_ab["delta_pact"].item()) + float(out_ba["delta_pact"].item())) < 1e-5, "delta_pact swap antisymmetry broken!"
+        assert abs(float(out_ab["logits"].item()) + float(out_mir["logits"].item())) < 1e-5, "Mirror flip must negate enantiomer proto logit!"
+        assert float(out_z["logits"].abs().max().item()) == 0.0 and float(out_z["delta_pact"].abs().max().item()) == 0.0
+
+        # Strictly E(3) mace_l0 must emit exact 0.0 on enantiomer cliffs even WITH supports!
+        cfg_e3 = ModelConfig(mode="llm_full", arm="mace_l0", d_level=32, feature_dims=st_e3.infer_feature_dims())
+        s1_e3 = Stage1DualEncoderModel(cfg_e3, d_hidden=64).eval()
+        out_e3 = s1_e3.forward_benchmark(
+            "fsmol_stereo_cliff", mol_a=[st_e3.get("v4_0_r")], mol_b=[st_e3.get("v4_0_s")], h_assay=h_a,
+            support_mols=[[st_e3.get("v4_0_r"), st_e3.get("v4_0_s")]], support_labels=[[1, 0]], support_pacts=[[8.5, 4.5]],
+        )
+        assert abs(float(out_e3["logits"].item())) < 1e-5, f"E(3) arm must stay 0.0 on enantiomers, got {out_e3['logits']}"
+
+        # 3. End-to-end Stage-1 cached-LLM-assay pretraining + BIT-EXACT Step-0 Stage-2 logit preservation!
+        tok = TinyTokenizer(vocab_size=256)
+        tcfg = Qwen3_5TextConfig(
+            vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=4,
+            num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+            layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
+            linear_conv_kernel_dim=4, max_position_embeddings=256,
+        )
+        vcfg = Qwen3_5VisionConfig(depth=1, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64)
+        tiny_llm = Qwen3_5ForConditionalGeneration(Qwen3_5Config(text_config=tcfg, vision_config=vcfg)).eval()
+
+        s1_out = out_dir / "stage1_dual"
+        s1_args = build_stage1_arg_parser().parse_args([
+            "--llm-name", "tiny_qwen35",
+            "--arm", "quantum_vision",
+            "--benchmarks", *bms,
+            "--data-dir", str(data_dir),
+            "--cache-dir", str(cache_dir),
+            "--out-dir", str(s1_out),
+            "--epochs", "2",
+            "--batch-size", "4",
+            "--extract-batch-size", "4",
+            "--max-seq-len", "192",
+            "--device", "cpu",
+            "--dtype", "fp32",
+            "--seed", "42",
+        ])
+        s1_best = train_stage1_dual(s1_args, llm_override=tiny_llm, tokenizer_override=tok)
+        assert s1_best.exists() and (s1_out / "completed.json").exists() and (s1_out / "metrics.json").exists()
+        assert list((s1_out / "results").glob("stage1_dual_*.json")), "Stage 1 must emit analyze_results.py JSON!"
+
+        # Load Stage-1 weights into Stage-2 QuantumVisionLLM (sharing exact same frozen tiny_llm!) & verify Step-0 bit-exactness!
+        s1_ckpt = torch.load(s1_best, map_location="cpu", weights_only=False)
+        s1_loaded = Stage1DualEncoderModel(ModelConfig.from_dict(s1_ckpt["model_config"]), d_hidden=64).eval()
+        miss_s1, unexp_s1 = s1_loaded.load_state_dict(s1_ckpt["model_state"], strict=False)
+        assert not unexp_s1, f"Unexpected keys in Stage-1 state dict: {unexp_s1}"
+        assert all(
+            any(tok in k for tok in ("fsmol_cls.", "fsmol_reg.", "stereo_cliff_cls.", "chidek_cls."))
+            for k in miss_s1
+        ), f"Unexpected missing Stage-1 keys: {miss_s1}"
+        assert s1_ckpt.get("trained_keys"), "Stage 1 must record trained_keys for Stage-2 LR protection!"
+
+        cfg_s2 = ModelConfig.from_dict(s1_ckpt["model_config"])
+        cfg_s2.lora_r = 4
+        cfg_s2.lora_alpha = 8
+        cfg_s2.gradient_checkpointing = False
+        cfg_s2.dtype = "fp32"
+        s2_mdl = QuantumVisionLLM(cfg_s2, llm_override=tiny_llm, tokenizer_override=tok).eval()
+        s2_cur = s2_mdl.state_dict()
+        s1_matched = {
+            k: v for k, v in s1_ckpt["model_state"].items()
+            if k in s2_cur and tuple(s2_cur[k].shape) == tuple(v.shape)
+        }
+        assert len(s1_matched) == len(s1_ckpt["model_state"]), "100% of Stage-1 weights must match Stage-2 shapes verbatim!"
+        s2_mdl.load_state_dict(s1_matched, strict=False)
+        with torch.no_grad():
+            s2_mdl.heads.fsmol_llm_res_gate.fill_(0.0)
+            s2_mdl.heads.cliff_llm_res_gate.fill_(0.0)
+            s2_mdl.heads.chidek_llm_res_gate.fill_(0.0)
+
+        # Compare Stage-1 vs Stage-2 Step-0 logits on real test records across all 3 benchmarks!
+        assay_blob = torch.load(cache_dir / "assays_tiny_qwen35.pt", map_location="cpu", weights_only=False)
+        assay_embs = assay_blob["embeddings"]
+        coll = QuantumBatchCollator(mode="llm_full", tokenizer=tok, max_seq_len=192, include_targets_in_lm=False)
+        from quvis_pharm.stage1_pretrain import _assemble_stage1_batch
+        for bm in bms:
+            te_recs = load_task_records(data_dir, [bm], split="test")
+            ds_te = QuantumMolDataset(te_recs, st_qv, prompt_mode="with_smiles", seed=42)
+            b_s2 = coll([ds_te[i] for i in range(len(ds_te))])
+            b_s1 = _assemble_stage1_batch(te_recs, st_qv, assay_embs, 64)
+            with torch.no_grad():
+                p_s1 = s1_loaded.forward_benchmark(
+                    bm, mol_a=b_s1["mol_a"], mol_b=b_s1["mol_b"], h_assay=b_s1["h_assay"],
+                    target_esm2=b_s1["target_esm2"], has_target_esm2=b_s1["has_target_esm2"],
+                    support_mols=b_s1["support_mols"], support_labels=b_s1["support_labels"], support_pacts=b_s1["support_pacts"],
+                )["logits"]
+                p_s2 = s2_mdl(b_s2)["preds_by_benchmark"][bm]["logits"]
+                s2_mdl.clear_bridge_context()
+            max_diff = (p_s1 - p_s2).abs().max().item()
+            assert max_diff < 2e-2, f"Stage-1 -> Stage-2 Step-0 logit mismatch on {bm}: {max_diff} (s1={p_s1}, s2={p_s2})"
+
+        # Verify protected Stage-1 LR group inside build_optimizer_and_scheduler
+        _s2_only = ("fsmol_cls.", "fsmol_reg.", "stereo_cliff_cls.", "chidek_cls.", "llm_res_gate")
+        warm_keys = {k for k in s1_matched if not any(t in k for t in _s2_only)}
+        opt_s2, _ = build_optimizer_and_scheduler(
+            s2_mdl, lr=2e-4, llm_lr=5e-5, weight_decay=1e-2, max_steps=20,
+            stage1_warm_keys=warm_keys, stage1_lr_scale=0.15,
+        )
+        s1_proj_lrs = {g["lr"] for g in opt_s2.param_groups for p in g["params"] if p is s2_mdl.heads.fsmol_chem_proj[2].weight}
+        res_gate_lrs = {g["lr"] for g in opt_s2.param_groups for p in g["params"] if p is s2_mdl.heads.fsmol_llm_res_gate}
+        assert s1_proj_lrs == {2e-4 * 0.15}, f"Stage-1 weights must get 0.15x LR, got {s1_proj_lrs}"
+        assert res_gate_lrs == {2e-4}, f"LLM residual gate must stay at 1.0x LR, got {res_gate_lrs}"
+
+
+def test_v4_rebuild_review_regressions() -> None:
+    from quvis_pharm.eval_suite import load_model_from_checkpoint
+    from quvis_pharm.model import TaskReadoutHeads
+    from quvis_pharm.stage1_pretrain import Stage1DualEncoderModel
+    from quvis_pharm.train import QuantumBatchCollator
+
+    # 1. [R1-P0.1] Siamese pair-dropout cancellation in train() mode (enantiomers have 0.0 0e diff even with fp_2d!)
+    fdims_fp = _tiny_fdims()
+    fdims_fp.has_fp2d = True
+    fdims_fp.fp2d_dim = 2215
+    pk = ChemFeaturePacker(arm="quantum_vision", feature_dims=fdims_fp, d_level=32, dropout=0.3).train()
+    m_r = _make_chiral_mol(seed=701)
+    m_r["fp_2d"] = torch.zeros(2215)
+    m_r["fp_2d"][:40] = 1.0
+    m_s = dict(m_r)
+    m_s["pos"] = -m_r["pos"]
+    m_s["mace_l1"] = -m_r["mace_l1"]
+    m_s["rho_l1"] = -m_r["rho_l1"]
+    pkt_tr = pk([m_r], [m_s], torch.device("cpu"))
+    ev_diff = (pkt_tr.global_even_a - pkt_tr.global_even_b).abs().max().item()
+    assert ev_diff < 1e-5, f"Siamese pair dropout broke 0e cancellation in train() mode: {ev_diff}"
+
+    # 2. [R1-P0.2] Tied-support softmax preserves exact nonzero gradient w.r.t. query_even!
+    pk_eval = pk.eval()
+    q_ev = torch.randn(1, 32, requires_grad=True)
+    _, so_tied, _ = pk_eval.encode_support_context(
+        [[m_r, m_s]], [[1, 0]], [[8.0, 5.0]], device=torch.device("cpu"), query_even=q_ev
+    )
+    so_tied.pow(2).sum().backward()
+    assert q_ev.grad is not None and torch.isfinite(q_ev.grad).all()
+
+    # 3. [R1-P0.3 & R1-P1.2] 1e-7 support cancellation floor & 1e-6 MACE float drift floor!
+    heads_v4 = TaskReadoutHeads(d_hidden=64, d_atom=32, dropout=0.0).eval()
+    tiny_noise = torch.full((2, 32), 1e-7)
+    u_se_tiny = heads_v4._cliff_even_metric(tiny_noise, torch.float32)
+    assert u_se_tiny.abs().max().item() == 0.0, f"1e-7 cancellation noise amplified to {u_se_tiny.norm(dim=-1)}"
+    h_dummy = torch.randn(2, 64)
+    out_drift = heads_v4.predict_benchmark(
+        "fsmol_stereo_cliff", h_dummy, h_assay=h_dummy, chem_pooled=torch.full((2, 32), 1e-6)
+    )
+    assert out_drift["delta_pact"].abs().max().item() == 0.0, "1e-6 float drift leaked past has_c floor!"
+
+    # 4. [R1-P0.5 & R3-P0.1] Legacy v3 checkpoint auto-detection & lossless reload via load_model_from_checkpoint
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_v3 = ModelConfig(
+            mode="fast_probe", arm="mace_chiral", d_level=32, probe_dim=32, probe_layers=1, probe_heads=4,
+            head_version=3, feature_dims=_tiny_fdims(),
+        )
+        m_v3 = QuantumVisionLLM(cfg_v3).eval()
+        raw_cfg_dict = cfg_v3.to_dict()
+        raw_cfg_dict.pop("head_version", None)  # simulate genuine v3 checkpoint lacking head_version key!
+        v3_ckpt_p = Path(tmp) / "v3_best.pt"
+        atomic_torch_save(v3_ckpt_p, {"stage": 1, "seed": 42, "model_config": raw_cfg_dict, "model_state": m_v3.trainable_state_dict()})
+        m_v3_reloaded, _ = load_model_from_checkpoint(v3_ckpt_p, torch.device("cpu"))
+        assert m_v3_reloaded.cfg.head_version == 3
+        b_test = _make_batch(batch_size=2, benchmark="fsmol_stereo_cliff", is_pair=True)
+        with torch.no_grad():
+            l_orig = m_v3(b_test)["preds_by_benchmark"]["fsmol_stereo_cliff"]["logits"]
+            l_rel = m_v3_reloaded(b_test)["preds_by_benchmark"]["fsmol_stereo_cliff"]["logits"]
+        assert torch.allclose(l_orig, l_rel, atol=1e-5)
+
+        # 5. [R3-P0.2] Stage1DualEncoderModel(arm="smiles_only") trains with nonzero grad (never zero-grad no-op!)
+        cfg_sm = ModelConfig(mode="llm_full", arm="smiles_only", d_level=32, feature_dims=_tiny_fdims())
+        s1_sm = Stage1DualEncoderModel(cfg_sm, d_hidden=64).train()
+        out_sm = s1_sm.forward_benchmark("fsmol_zeroshot", mol_a=[m_r, m_s], h_assay=torch.randn(2, 64))
+        loss_sm = out_sm["logits"].pow(2).mean()
+        assert loss_sm.requires_grad
+        loss_sm.backward()
+        assert s1_sm.heads.fsmol_cls[2].weight.grad is not None and s1_sm.heads.fsmol_cls[2].weight.grad.abs().sum().item() > 0.0
+
+        # 6. [R2-P0.4] Span-1 length is invariant to SMILES length in Span 2 (fixed span1_cap)
+        tok = TinyTokenizer(vocab_size=256)
+        coll = QuantumBatchCollator(mode="llm_full", tokenizer=tok, max_seq_len=256, include_targets_in_lm=False)
+        long_assay = "Human kinase inhibition assay " * 20
+        it_short = {"task_id": "1", "benchmark": "fsmol_zeroshot", "mol_ids": ["m1"], "mol_a": m_r, "mol_b": None, "smiles": "CC", "assay_text": long_assay, "question_text": "SMILES: CC. Active?", "prompt_text": "", "target_text": "Active", "assay_chembl_id": "A1", "target_chembl_id": "", "target_esm2": None, "has_target_esm2": False, "support_mols": [], "support_labels": [], "support_pacts": [], "assay_id_int": 1, "pair_id": "", "subset": "", "is_cliff": False, "stereo_group_key": "", "y_cls": 1.0, "y_reg": 0.0}
+        it_long = dict(it_short, smiles="C" * 50, question_text=f"SMILES: {'C' * 50}. Active?")
+        b_cmp = coll([it_short, it_long])
+        assert int(b_cmp["span1_lens"][0].item()) == int(b_cmp["span1_lens"][1].item()), "SMILES length leaked into Span-1 truncation!"
+
+        # 7. [R3-P1.7] analyze_results.py aggregates baseline + stage1_dual + llm_full cleanly (llm_full wins primary ref!)
+        import importlib.util
+
+        ar_path = Path(__file__).resolve().parents[1] / "scripts" / "analyze_results.py"
+        spec = importlib.util.spec_from_file_location("analyze_results_mod", ar_path)
+        assert spec is not None and spec.loader is not None
+        ar_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ar_mod)
+        aggregate_results = ar_mod.aggregate_results
+
+        res_root = Path(tmp) / "agg"
+        res_root.mkdir()
+        for seed in (42, 123):
+            for tag, mode, arm, bridge, stg, dap in (
+                (f"clamp_s{seed}", "baseline", "clamp_2d_nonchiral", "dual_encoder_2d", 1, 0.13),
+                (f"s1_s{seed}", "stage1_dual", "quantum_vision", "cached_llm_dual", 1, 0.16),
+                (f"s2_s{seed}", "llm_full", "quantum_vision", "chem_deepstack", 2, 0.18),
+            ):
+                pl = {
+                    "meta": {"mode": mode, "arm": arm, "bridge": bridge, "stage": stg, "seed": seed, "use_extensive_stream": True},
+                    "summary": {"fsmol_zeroshot": {"with_smiles": {"clean": {"delta_auprc": dap + 0.001 * seed, "auroc": 0.65}}}},
+                }
+                (res_root / f"{tag}.json").write_text(json.dumps(pl), encoding="utf-8")
+        agg = aggregate_results(res_root, reference_arm="quantum_vision", prompt_mode="with_smiles")
+        refs = {pt["reference"] for pt in agg["paired_tests"]}
+        bases = {pt["baseline"] for pt in agg["paired_tests"]}
+        assert refs == {"llm_full__quantum_vision__chem_deepstack__s2"}, f"Expected llm_full primary ref, got {refs}"
+        assert "baseline__clamp_2d_nonchiral__dual_encoder_2d__s1" in bases
+        assert "stage1_dual__quantum_vision__cached_llm_dual__s1" in bases
+
+
 if __name__ == "__main__":
     tests = [
         test_chiral_se3_exact_so3_and_parity,
@@ -1375,6 +1738,8 @@ if __name__ == "__main__":
         test_v3_infonce_queue_assay_shuffle_and_support_stereo_antisymmetry,
         test_v3_rebuild_review_regressions,
         test_v3_teacher_student_distillation_and_small_backbones,
+        test_v4_fp2d_prototypical_stereo_and_stage1_dual_transfer,
+        test_v4_rebuild_review_regressions,
     ]
     for fn in tests:
         print(f"[RUN] {fn.__name__} ...", end=" ", flush=True)

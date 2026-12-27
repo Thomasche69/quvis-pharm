@@ -164,7 +164,10 @@ def aggregate_results(
             (mode, reference_arm, "chem_deepstack", stage, True),
             (mode, reference_arm, bridge, stage, True),
         ]
-        if primary_ref_key is not None and mode == "baseline":
+        if primary_ref_key is not None and (
+            mode in ("baseline", "stage1_dual", "fast_probe")
+            or (mode == "llm_full" and arm == reference_arm and stage < primary_ref_key[3])
+        ):
             candidate_refs.insert(0, primary_ref_key)
         ref_key = next((rk for rk in candidate_refs if rk in groups and rk != base_key), None)
         if ref_key is None:

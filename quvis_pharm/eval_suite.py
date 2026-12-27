@@ -616,7 +616,17 @@ def load_model_from_checkpoint(
     load_in_4bit: Optional[bool] = None,
 ) -> Tuple[QuantumVisionLLM, Dict[str, Any]]:
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    cfg = ModelConfig.from_dict(ckpt["model_config"])
+    raw_cfg = ckpt.get("model_config") or {}
+    cfg = ModelConfig.from_dict(raw_cfg)
+    st = ckpt.get("model_state") or {}
+    # Auto-detect legacy v3 checkpoints (1-layer fsmol_llm_proj + cliff_llm_proj) for lossless eval & distillation!
+    if "head_version" not in raw_cfg:
+        if "heads.cliff_llm_proj.1.weight" in st or (
+            isinstance(st.get("heads.fsmol_llm_proj.2.weight"), torch.Tensor)
+            and int(st["heads.fsmol_llm_proj.2.weight"].shape[0]) == int(cfg.d_level)
+        ):
+            cfg.head_version = 3
+            logger.info("Auto-detected legacy v3 readout heads in %s; loading head_version=3.", checkpoint_path)
     if eff_dtype is not None:
         cfg.dtype = eff_dtype
     if load_in_4bit is not None:

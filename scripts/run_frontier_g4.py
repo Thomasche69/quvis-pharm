@@ -64,24 +64,29 @@ def run_pipeline(args: argparse.Namespace) -> None:
             if extra not in arms:
                 arms.append(extra)
 
-    # 0. Matched CLAMP-style 2D baselines on the exact same test splits
+    # 0. Matched CLAMP-style 2D baselines on the exact same test splits (skip completed on disconnect resume!)
     if args.run_clamp_baselines:
         for seed in seeds:
             for b_name in ("clamp_2d_nonchiral", "clamp_2d_chiral"):
+                b_out = out_root / f"baseline_{b_name}_s{seed}"
+                b_res = b_out / "results" / f"{b_name}_s{seed}.json"
+                if b_res.exists() and not args.force_retrain and not args.dry_run:
+                    print(f"[run_frontier_g4] Reusing completed CLAMP baseline: {b_res}", flush=True)
+                    continue
                 _run_cmd(
                     [
                         py, "-m", "quvis_pharm.baselines",
                         "--baseline", b_name,
                         "--data-dir", str(args.data_dir),
-                        "--out-dir", str(out_root / f"baseline_{b_name}_s{seed}"),
+                        "--out-dir", str(b_out),
                         "--seed", str(seed),
                     ],
                     dry_run=args.dry_run,
                 )
 
-    # 0B. Offline Teacher Distillation Cache Export (run ONCE for any number of compact students!)
+    # 0B. Offline Teacher Distillation Cache Export (only when Stage 2 runs!)
     resolved_distill_targets: Optional[Path] = Path(args.distill_targets) if args.distill_targets else None
-    if args.teacher_checkpoint:
+    if args.teacher_checkpoint and (2 in stages):
         if resolved_distill_targets is None:
             t_slug = str(args.teacher_checkpoint).rstrip("/").split("/")[-1].replace(".pt", "").replace(".", "_")
             base_dir = Path(args.cache_dir) if args.cache_dir else out_root
@@ -108,12 +113,40 @@ def run_pipeline(args: argparse.Namespace) -> None:
             stage2_ckpt: Optional[Path] = None
             final_ckpt: Optional[Path] = None
 
-            s1_dir = arm_root / "stage1_probe"
+            s1_dir = arm_root / ("stage1_dual" if args.stage1_mode == "dual_cached" else "stage1_probe")
             existing_s1 = s1_dir / "state" / "best.pt"
             done_s1 = (s1_dir / "completed.json").exists() and existing_s1.exists()
-            if 1 in stages:
+            skip_s1_smiles = (arm == "smiles_only" and args.stage1_mode == "dual_cached")
+            if 1 in stages and not skip_s1_smiles:
+                if args.force_retrain and not args.dry_run:
+                    for stale_p in (s1_dir / "completed.json", s1_dir / "state" / "latest.pt"):
+                        if stale_p.exists():
+                            stale_p.unlink()
+                    done_s1 = False
                 if done_s1 and not args.force_retrain and not args.dry_run:
                     print(f"[run_frontier_g4] Reusing completed Stage-1 checkpoint: {existing_s1}", flush=True)
+                elif args.stage1_mode == "dual_cached":
+                    cmd1 = [
+                        py, "-m", "quvis_pharm.stage1_pretrain",
+                        "--llm-name", backbone_id,
+                        "--arm", arm,
+                        "--benchmarks", *benchmarks,
+                        "--data-dir", str(args.data_dir),
+                        "--out-dir", str(s1_dir),
+                        "--epochs", str(args.epochs_stage1),
+                        "--batch-size", str(args.batch_size_stage1),
+                        "--max-seq-len", str(args.max_seq_len),
+                        "--lr", str(args.stage1_lr),
+                        "--seed", str(seed),
+                        "--dtype", "bf16",
+                    ]
+                    if use_4bit:
+                        cmd1.append("--load-in-4bit")
+                    if args.cache_dir:
+                        cmd1.extend(["--cache-dir", str(args.cache_dir)])
+                    if args.init_packer_from_teacher and args.teacher_checkpoint:
+                        cmd1.extend(["--init-packer-from", str(args.teacher_checkpoint)])
+                    _run_cmd(cmd1, dry_run=args.dry_run)
                 else:
                     cmd1 = [
                         py, "-m", "quvis_pharm.train",
@@ -125,7 +158,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                         "--out-dir", str(s1_dir),
                         "--seed", str(seed),
                         "--max-steps", str(args.max_steps_stage1),
-                        "--batch-size", str(args.batch_size_stage1),
+                        "--batch-size", str(min(args.batch_size_stage1, 64)),
                         "--eval-every", str(args.eval_every_stage1),
                         "--dtype", "bf16",
                     ]
@@ -137,11 +170,20 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     _run_cmd(cmd1, dry_run=args.dry_run)
                 stage1_ckpt = existing_s1
                 final_ckpt = stage1_ckpt
+            elif done_s1 and not skip_s1_smiles:
+                # Seamlessly warm-start Stage 2 when user ran `STAGES="1"` first and then switched to `STAGES="2"`!
+                stage1_ckpt = existing_s1
+                print(f"[run_frontier_g4] Found completed Stage-1 checkpoint for Stage-2 warm-start: {existing_s1}", flush=True)
 
             s2_dir = arm_root / "stage2_sft"
             existing_s2 = s2_dir / "state" / "best.pt"
             done_s2 = (s2_dir / "completed.json").exists() and existing_s2.exists()
             if 2 in stages:
+                if args.force_retrain and not args.dry_run:
+                    for stale_p in (s2_dir / "completed.json", s2_dir / "state" / "latest.pt"):
+                        if stale_p.exists():
+                            stale_p.unlink()
+                    done_s2 = False
                 if done_s2 and not args.force_retrain and not args.dry_run:
                     print(f"[run_frontier_g4] Reusing completed Stage-2 checkpoint: {existing_s2}", flush=True)
                 else:
@@ -171,14 +213,18 @@ def run_pipeline(args: argparse.Namespace) -> None:
                         cmd2.append("--load-in-4bit")
                     if args.cache_dir:
                         cmd2.extend(["--cache-dir", str(args.cache_dir)])
+                    # Always pass matching warm-start flags alongside --resume-training so param groups match!
+                    if stage1_ckpt is not None and not skip_s1_smiles:
+                        if args.stage1_mode == "dual_cached":
+                            cmd2.extend(["--init-from-stage1", str(stage1_ckpt), "--stage1-lr-scale", str(args.stage1_lr_scale)])
+                        else:
+                            cmd2.extend(["--init-packer-from", str(stage1_ckpt)])
+                    elif args.init_packer_from_teacher and args.teacher_checkpoint:
+                        cmd2.extend(["--init-packer-from", str(args.teacher_checkpoint)])
                     s2_latest = s2_dir / "state" / "latest.pt"
                     if s2_latest.exists() and not args.force_retrain and not args.dry_run:
                         print(f"[run_frontier_g4] Auto-resuming incomplete Stage-2 run from: {s2_latest}", flush=True)
                         cmd2.extend(["--resume-training", str(s2_latest)])
-                    elif 1 in stages and stage1_ckpt is not None:
-                        cmd2.extend(["--init-packer-from", str(stage1_ckpt)])
-                    elif args.init_packer_from_teacher and args.teacher_checkpoint:
-                        cmd2.extend(["--init-packer-from", str(args.teacher_checkpoint)])
                     if resolved_distill_targets is not None:
                         cmd2.extend([
                             "--distill-targets", str(resolved_distill_targets),
@@ -196,6 +242,11 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 s3_dir = arm_root / "stage3_grpo"
                 existing_s3 = s3_dir / "state" / "best.pt"
                 done_s3 = (s3_dir / "completed.json").exists() and existing_s3.exists()
+                if args.force_retrain and not args.dry_run:
+                    for stale_p in (s3_dir / "completed.json", s3_dir / "state" / "latest.pt"):
+                        if stale_p.exists():
+                            stale_p.unlink()
+                    done_s3 = False
                 if done_s3 and not args.force_retrain and not args.dry_run:
                     print(f"[run_frontier_g4] Reusing completed Stage-3 checkpoint: {existing_s3}", flush=True)
                 else:
@@ -232,56 +283,72 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 final_ckpt = existing_s3
 
             if 2 in stages and 3 in stages and stage2_ckpt is not None:
-                eval_s2 = [
-                    py, "-m", "quvis_pharm.eval_suite",
-                    "--checkpoint", str(stage2_ckpt),
-                    "--data-dir", str(args.data_dir),
-                    "--out-dir", str(arm_root / "stage2_eval"),
-                    "--run-tag", f"{arm}_{args.bridge}_s{seed}_stage2",
-                    "--benchmarks", *benchmarks,
-                    "--batch-size", str(args.eval_batch_size),
-                    "--max-seq-len", str(args.max_seq_len),
-                    "--seed", str(seed),
-                ]
-                if args.cache_dir:
-                    eval_s2.extend(["--cache-dir", str(args.cache_dir)])
-                if use_4bit:
-                    eval_s2.append("--load-in-4bit")
-                if args.eval_generation:
-                    eval_s2.extend(["--eval-generation", "--eval-gen-max-samples", str(args.eval_gen_max_samples)])
-                _run_cmd(eval_s2, dry_run=args.dry_run)
+                s2_eval_res = arm_root / "stage2_eval" / "results" / f"{arm}_{args.bridge}_s{seed}_stage2.json"
+                if s2_eval_res.exists() and not args.force_retrain and not args.dry_run:
+                    print(f"[run_frontier_g4] Reusing completed Stage-2 eval: {s2_eval_res}", flush=True)
+                else:
+                    eval_s2 = [
+                        py, "-m", "quvis_pharm.eval_suite",
+                        "--checkpoint", str(stage2_ckpt),
+                        "--data-dir", str(args.data_dir),
+                        "--out-dir", str(arm_root / "stage2_eval"),
+                        "--run-tag", f"{arm}_{args.bridge}_s{seed}_stage2",
+                        "--benchmarks", *benchmarks,
+                        "--batch-size", str(args.eval_batch_size),
+                        "--max-seq-len", str(args.max_seq_len),
+                        "--seed", str(seed),
+                    ]
+                    if args.cache_dir:
+                        eval_s2.extend(["--cache-dir", str(args.cache_dir)])
+                    if use_4bit:
+                        eval_s2.append("--load-in-4bit")
+                    if args.eval_generation:
+                        eval_s2.extend(["--eval-generation", "--eval-gen-max-samples", str(args.eval_gen_max_samples)])
+                    _run_cmd(eval_s2, dry_run=args.dry_run)
 
-            if final_ckpt is not None:
-                eval_cmd = [
-                    py, "-m", "quvis_pharm.eval_suite",
-                    "--checkpoint", str(final_ckpt),
-                    "--data-dir", str(args.data_dir),
-                    "--out-dir", str(arm_root),
-                    "--run-tag", f"{arm}_{args.bridge}_s{seed}",
-                    "--benchmarks", *benchmarks,
-                    "--batch-size", str(args.eval_batch_size),
-                    "--max-seq-len", str(args.max_seq_len),
-                    "--seed", str(seed),
-                ]
-                if args.cache_dir:
-                    eval_cmd.extend(["--cache-dir", str(args.cache_dir)])
-                if use_4bit:
-                    eval_cmd.append("--load-in-4bit")
-                if args.eval_generation and (2 in stages or 3 in stages):
-                    eval_cmd.extend(["--eval-generation", "--eval-gen-max-samples", str(args.eval_gen_max_samples)])
-                _run_cmd(eval_cmd, dry_run=args.dry_run)
+            need_eval_suite = (2 in stages) or (3 in stages) or (args.stage1_mode == "fast_probe")
+            if final_ckpt is not None and need_eval_suite:
+                final_res = arm_root / "results" / f"{arm}_{args.bridge}_s{seed}.json"
+                if final_res.exists() and not args.force_retrain and not args.dry_run:
+                    print(f"[run_frontier_g4] Reusing completed evaluation: {final_res}", flush=True)
+                else:
+                    eval_cmd = [
+                        py, "-m", "quvis_pharm.eval_suite",
+                        "--checkpoint", str(final_ckpt),
+                        "--data-dir", str(args.data_dir),
+                        "--out-dir", str(arm_root),
+                        "--run-tag", f"{arm}_{args.bridge}_s{seed}",
+                        "--benchmarks", *benchmarks,
+                        "--batch-size", str(args.eval_batch_size),
+                        "--max-seq-len", str(args.max_seq_len),
+                        "--seed", str(seed),
+                    ]
+                    if args.cache_dir:
+                        eval_cmd.extend(["--cache-dir", str(args.cache_dir)])
+                    if use_4bit:
+                        eval_cmd.append("--load-in-4bit")
+                    if args.eval_generation and (2 in stages or 3 in stages):
+                        eval_cmd.extend(["--eval-generation", "--eval-gen-max-samples", str(args.eval_gen_max_samples)])
+                    _run_cmd(eval_cmd, dry_run=args.dry_run)
 
     # H4 & bridge architectural ablations
     if args.run_ablations and 2 in stages:
         s0 = seeds[0]
-        s1_ref = out_root / f"quantum_vision_s{s0}" / "stage1_probe" / "state" / "best.pt"
+        s1_sub = "stage1_dual" if args.stage1_mode == "dual_cached" else "stage1_probe"
+        s1_ref = out_root / f"quantum_vision_s{s0}" / s1_sub / "state" / "best.pt"
         for abl_name, abl_bridge, extra_flags in (
             ("noext_h4", args.bridge, ["--no-extensive-stream"]),
             ("bridge_qformer", "qformer", []),
             ("bridge_layer0", "layer0_mlp", []),
         ):
+            if abl_bridge == args.bridge and not extra_flags:
+                continue
             abl_dir = out_root / f"ablation_{abl_name}_s{s0}"
             abl_best = abl_dir / "state" / "best.pt"
+            if args.force_retrain and not args.dry_run:
+                for stale_p in (abl_dir / "completed.json", abl_dir / "state" / "latest.pt"):
+                    if stale_p.exists():
+                        stale_p.unlink()
             if (abl_dir / "completed.json").exists() and abl_best.exists() and not args.force_retrain and not args.dry_run:
                 print(f"[run_frontier_g4] Reusing completed ablation: {abl_best}", flush=True)
             else:
@@ -310,30 +377,37 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 ]
                 if args.cache_dir:
                     cmd_a.extend(["--cache-dir", str(args.cache_dir)])
+                if abl_name != "noext_h4" and s1_ref.exists():
+                    if args.stage1_mode == "dual_cached":
+                        cmd_a.extend(["--init-from-stage1", str(s1_ref), "--stage1-lr-scale", str(args.stage1_lr_scale)])
+                    else:
+                        cmd_a.extend(["--init-packer-from", str(s1_ref)])
                 abl_latest = abl_dir / "state" / "latest.pt"
                 if abl_latest.exists() and not args.force_retrain and not args.dry_run:
                     cmd_a.extend(["--resume-training", str(abl_latest)])
-                elif 1 in stages and abl_name != "noext_h4" and s1_ref.exists():
-                    cmd_a.extend(["--init-packer-from", str(s1_ref)])
                 if use_4bit:
                     cmd_a.append("--load-in-4bit")
                 _run_cmd(cmd_a, dry_run=args.dry_run)
-            eval_a = [
-                py, "-m", "quvis_pharm.eval_suite",
-                "--checkpoint", str(abl_dir / "state" / "best.pt"),
-                "--data-dir", str(args.data_dir),
-                "--out-dir", str(abl_dir),
-                "--run-tag", f"ablation_{abl_name}_s{s0}",
-                "--benchmarks", *benchmarks,
-                "--batch-size", str(args.eval_batch_size),
-                "--max-seq-len", str(args.max_seq_len),
-                "--seed", str(s0),
-            ]
-            if args.cache_dir:
-                eval_a.extend(["--cache-dir", str(args.cache_dir)])
-            if use_4bit:
-                eval_a.append("--load-in-4bit")
-            _run_cmd(eval_a, dry_run=args.dry_run)
+            abl_res = abl_dir / "results" / f"ablation_{abl_name}_s{s0}.json"
+            if abl_res.exists() and not args.force_retrain and not args.dry_run:
+                print(f"[run_frontier_g4] Reusing completed ablation eval: {abl_res}", flush=True)
+            else:
+                eval_a = [
+                    py, "-m", "quvis_pharm.eval_suite",
+                    "--checkpoint", str(abl_dir / "state" / "best.pt"),
+                    "--data-dir", str(args.data_dir),
+                    "--out-dir", str(abl_dir),
+                    "--run-tag", f"ablation_{abl_name}_s{s0}",
+                    "--benchmarks", *benchmarks,
+                    "--batch-size", str(args.eval_batch_size),
+                    "--max-seq-len", str(args.max_seq_len),
+                    "--seed", str(s0),
+                ]
+                if args.cache_dir:
+                    eval_a.extend(["--cache-dir", str(args.cache_dir)])
+                if use_4bit:
+                    eval_a.append("--load-in-4bit")
+                _run_cmd(eval_a, dry_run=args.dry_run)
 
     # Aggregate results with Holm-Bonferroni tests
     _run_cmd(
@@ -347,10 +421,11 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="End-to-end QuVis-Pharm frontier pipeline.")
-    p.add_argument("--backbone", type=str, default="qwen4")
+    p = argparse.ArgumentParser(description="End-to-end QuVis-Pharm v4 frontier pipeline.")
+    p.add_argument("--backbone", type=str, default="qwen3.5-9b")
     p.add_argument("--quantization", choices=("bf16", "4bit"), default="bf16")
-    p.add_argument("--stages", type=str, default="2")
+    p.add_argument("--stages", type=str, default="1,2")
+    p.add_argument("--stage1-mode", choices=("dual_cached", "fast_probe"), default="dual_cached")
     p.add_argument("--arms", type=str, default="quantum_vision")
     p.add_argument("--bridge", type=str, default="chem_deepstack")
     p.add_argument("--benchmarks", type=str, default="all")
@@ -358,16 +433,19 @@ def main() -> int:
     p.add_argument("--data-dir", type=str, required=True)
     p.add_argument("--cache-dir", type=str, default=None)
     p.add_argument("--out-dir", type=str, required=True)
+    p.add_argument("--epochs-stage1", type=int, default=15)
+    p.add_argument("--stage1-lr", type=float, default=5e-4)
+    p.add_argument("--stage1-lr-scale", type=float, default=0.15)
     p.add_argument("--max-steps-stage1", type=int, default=800)
-    p.add_argument("--max-steps-stage2", type=int, default=3200)
+    p.add_argument("--max-steps-stage2", type=int, default=1600)
     p.add_argument("--max-steps-stage3", type=int, default=150)
     p.add_argument("--eval-every-stage1", type=int, default=200)
     p.add_argument("--eval-every-stage2", type=int, default=400)
     p.add_argument("--eval-every-stage3", type=int, default=50)
-    p.add_argument("--batch-size-stage1", type=int, default=32)
-    p.add_argument("--batch-size-stage2", type=int, default=4)
+    p.add_argument("--batch-size-stage1", type=int, default=256)
+    p.add_argument("--batch-size-stage2", type=int, default=8)
     p.add_argument("--batch-size-stage3", type=int, default=4)
-    p.add_argument("--grad-accum", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--eval-batch-size", type=int, default=16)
     p.add_argument("--max-seq-len", type=int, default=512)
     p.add_argument("--lr", type=float, default=2e-4)

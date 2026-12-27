@@ -86,7 +86,7 @@ def _worker_init_fn(worker_id: int) -> None:
 
 def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.parent / f"{path.name}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, sort_keys=False)
     os.replace(tmp, path)
@@ -94,7 +94,7 @@ def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
 
 def atomic_torch_save(path: Path, obj: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / (path.name + ".tmp")
+    tmp = path.parent / f"{path.name}.{os.getpid()}.tmp"
     torch.save(obj, tmp)
     os.replace(tmp, path)
 
@@ -169,7 +169,7 @@ def _file_matches_encoder(fname: str, needed: Sequence[str]) -> bool:
     if not needed:
         return False
     low = fname.lower()
-    if "esm2" in low or "targets_esm" in low:
+    if any(skip in low for skip in ("esm2", "targets_esm", "fp2d", "assays_", "teacher_targets")):
         return False
     for enc in needed:
         if enc == "mace" and "mace" in low:
@@ -265,7 +265,89 @@ class FeatureCacheStore:
             return None
         return self.target_esm2.get(str(target_chembl_id).strip())
 
+    def ensure_fp2d(self, cache_dir: Optional[Path], *, arm: str = "quantum_vision") -> int:
+        """Populate strictly non-chiral 0e 2D scaffold fingerprints (`fp_2d`, 2215-d) for `quantum_vision`.
+
+        Computed strictly from non-isomeric `canonical_smiles` with `use_chirality=False`
+        (Morgan ECFP4 count + MACCS), deduplicated by non-isomeric SMILES so every stereoisomer
+        pair gets bit-exact identical `fp_2d` (zero 2D stereo leakage!). Cached to
+        `cache_dir / "fp2d_nonchiral.pt"` in float16 (~200 MB for 48k molecules).
+        """
+        if arm != "quantum_vision" or not self.entries:
+            return 0
+        from quvis_pharm.baselines import compute_2d_fingerprint
+
+        fp_path = (Path(cache_dir) / "fp2d_nonchiral.pt") if cache_dir is not None else None
+        disk_map: Dict[str, torch.Tensor] = {}
+        if fp_path is not None and fp_path.exists():
+            try:
+                blob = torch.load(fp_path, map_location="cpu", weights_only=False)
+                if isinstance(blob, dict) and str(blob.get("encoder") or "fp2d_nonchiral") == "fp2d_nonchiral":
+                    raw_m = blob.get("molecules") if isinstance(blob.get("molecules"), dict) else blob
+                    if isinstance(raw_m, dict):
+                        disk_map = {
+                            str(k): v.detach().cpu()
+                            for k, v in raw_m.items()
+                            if isinstance(v, torch.Tensor) and v.numel() == 2215
+                        }
+            except Exception as exc:
+                logger.warning("Could not read cached fp2d %s (%s); recomputing.", fp_path, exc)
+
+        populated = 0
+        newly_computed = 0
+        smi_cache: Dict[str, torch.Tensor] = {}
+        for mid, entry in self.entries.items():
+            if isinstance(entry.get("fp_2d"), torch.Tensor) and entry["fp_2d"].numel() == 2215:
+                populated += 1
+                continue
+            cached_t = disk_map.get(mid)
+            if cached_t is not None and cached_t.numel() == 2215:
+                entry["fp_2d"] = cached_t.to(torch.float16)
+                populated += 1
+                continue
+            smi = str(entry.get("canonical_smiles") or "").strip()
+            if not smi:
+                continue
+            # Defense-in-depth: strip any stray stereo symbols before deduplicating & computing fp_2d
+            if any(ch in smi for ch in ("@", "/", "\\")):
+                try:
+                    from rdkit import Chem
+
+                    m_tmp = Chem.MolFromSmiles(smi)
+                    if m_tmp is not None:
+                        smi = Chem.MolToSmiles(m_tmp, canonical=True, isomericSmiles=False)
+                except Exception:
+                    pass
+            if smi not in smi_cache:
+                arr = compute_2d_fingerprint(smi, use_chirality=False)
+                if float(np.abs(arr).max()) <= 0.0:
+                    continue
+                smi_cache[smi] = torch.from_numpy(arr).to(torch.float16)
+            t_fp = smi_cache[smi]
+            entry["fp_2d"] = t_fp
+            disk_map[mid] = t_fp
+            populated += 1
+            newly_computed += 1
+
+        if newly_computed > 0 and fp_path is not None:
+            try:
+                fp_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_torch_save(fp_path, {"encoder": "fp2d_nonchiral", "dim": 2215, "molecules": disk_map})
+                logger.info(
+                    "Computed & cached %d strictly non-chiral 0e fp_2d descriptors (%d total) -> %s",
+                    newly_computed,
+                    populated,
+                    fp_path,
+                )
+            except Exception as exc:
+                logger.warning("Could not save fp2d cache to %s: %s", fp_path, exc)
+        elif populated > 0:
+            logger.info("Loaded %d cached strictly non-chiral 0e fp_2d descriptors for arm=%s.", populated, arm)
+        return populated
+
     def load_cache_dir(self, cache_dir: Optional[Path], benchmarks: Sequence[str], *, arm: str = "quantum_vision") -> int:
+        if arm == "quantum_vision":
+            self.ensure_fp2d(cache_dir, arm=arm)
         if cache_dir is None or not Path(cache_dir).exists():
             return 0
         self.load_target_esm2(cache_dir)
@@ -411,8 +493,12 @@ class FeatureCacheStore:
             has_aimnet=False,
             has_forces=False,
             has_dipole=False,
+            has_fp2d=False,
         )
         for e in self.entries.values():
+            if isinstance(e.get("fp_2d"), torch.Tensor) and e["fp_2d"].numel() > 0 and not fdims.has_fp2d:
+                fdims.fp2d_dim = int(e["fp_2d"].numel())
+                fdims.has_fp2d = True
             if isinstance(e.get("unimol_atom"), torch.Tensor) and not fdims.has_unimol:
                 fdims.unimol_atom = int(e["unimol_atom"].shape[-1])
                 fdims.has_unimol = True
@@ -614,6 +700,7 @@ class QuantumMolDataset(Dataset):
 
         # Dynamically append active support summary to Span 1 (`assay_txt`) — 100% query-molecule-free!
         # Guarantees `assay_shuffle` (both eval AND MolPO) shuffles assay text + ESM-2 + 3D supports + support text together!
+        assay_txt = assay_txt.strip()
         if sup_ids and assay_txt:
             parts_s = [
                 f"S{si+1}: {'Active' if sl == 1 else 'Inactive'}"
@@ -801,15 +888,15 @@ class QuantumBatchCollator:
                     t_ids = []
                     w_ids = []
 
-                # Truncate ONLY Span 1 (keeping 75% structured header + 25% tail) so Span 2 & Target NEVER truncate!
-                # If Span 2 + Target ever exceeds budget, still reserve min_s1 for the Bioassay header
-                # so causal Span-1 `h_assay` stays non-empty and molecule-free!
+                # Truncate ONLY Span 1 using a shared fixed cap `span1_cap` (identical to stage1_pretrain.py!)
+                # so Stage-1 & Stage-2 Span-1 tokens match bit-exact AND SMILES length never leaks into h_assay!
                 budget_text = max(48, self.max_seq_len - prefix_reserve)
+                span1_cap = max(64, int(self.max_seq_len) - 192)
                 min_s1 = min(len(s1_ids), max(16, budget_text // 4)) if s1_ids else 0
                 if len(s2_ids) + len(t_ids) + min_s1 > budget_text:
                     max_s2 = max(16, budget_text - len(t_ids) - min_s1)
                     s2_ids = s2_ids[-max_s2:]  # keep question + "\nAnswer: <answer>" tail!
-                max_s1 = max(min_s1, budget_text - len(s2_ids) - len(t_ids))
+                max_s1 = min(span1_cap, max(min_s1, budget_text - len(s2_ids) - len(t_ids)))
                 if len(s1_ids) > max_s1:
                     h_keep = max(8, int(max_s1 * 0.75))
                     t_keep = max(0, max_s1 - h_keep)
@@ -1011,6 +1098,8 @@ class CrossAssayInfoNCEQueue:
         self.q_chem: Optional[torch.Tensor] = None  # (Q, D) CPU fp32
         self.q_aid: Optional[torch.Tensor] = None  # (Q,) CPU long
         self.q_y: Optional[torch.Tensor] = None  # (Q,) CPU fp32
+        self.q_tid: Optional[torch.Tensor] = None  # (Q,) CPU long (0 = unknown)
+        self.q_mid: Optional[torch.Tensor] = None  # (Q,) CPU long (0 = unknown)
 
     def compute_loss(
         self,
@@ -1019,13 +1108,18 @@ class CrossAssayInfoNCEQueue:
         assay_ids: torch.Tensor,
         y_cls: torch.Tensor,
         scale: torch.Tensor,
+        *,
+        target_ids: Optional[torch.Tensor] = None,
+        mol_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         device = z_assay.device
         za = z_assay.float()
         zc = z_chem.float()
         aids = assay_ids.to(device=device, dtype=torch.long)
         ys = y_cls.to(device=device, dtype=torch.float32)
-        sc = scale.float().clamp(2.0, 15.0)
+        tids = target_ids.to(device=device, dtype=torch.long) if target_ids is not None else torch.zeros_like(aids)
+        mids = mol_ids.to(device=device, dtype=torch.long) if mol_ids is not None else torch.zeros_like(aids)
+        sc = scale.float().clamp(2.0, 25.0)
 
         if self.q_assay is not None and self.q_chem is not None and self.q_aid is not None and self.q_y is not None:
             # Flip queue newest-first so deduplication selects the FRESHEST queue entry per assay,
@@ -1034,11 +1128,23 @@ class CrossAssayInfoNCEQueue:
             k_chem = torch.cat([zc, self.q_chem.flip(0).to(device)], dim=0)
             k_aid = torch.cat([aids, self.q_aid.flip(0).to(device)], dim=0)
             k_y = torch.cat([ys, self.q_y.flip(0).to(device)], dim=0)
+            k_tid = (
+                torch.cat([tids, self.q_tid.flip(0).to(device)], dim=0)
+                if self.q_tid is not None
+                else torch.zeros_like(k_aid)
+            )
+            k_mid = (
+                torch.cat([mids, self.q_mid.flip(0).to(device)], dim=0)
+                if self.q_mid is not None
+                else torch.zeros_like(k_aid)
+            )
         else:
             k_assay = za
             k_chem = zc
             k_aid = aids
             k_y = ys
+            k_tid = tids
+            k_mid = mids
 
         pos_idx = torch.nonzero(ys > 0.5, as_tuple=False).reshape(-1)
         if pos_idx.numel() == 0:
@@ -1053,23 +1159,30 @@ class CrossAssayInfoNCEQueue:
         uniq_idx = torch.tensor(list(seen_a.values()), device=device, dtype=torch.long)
         bank_assay = k_assay[uniq_idx]  # (U, D)
         bank_aid = k_aid[uniq_idx]  # (U,)
+        bank_tid = k_tid[uniq_idx]  # (U,)
 
         losses_m2a: List[torch.Tensor] = []
         losses_a2m: List[torch.Tensor] = []
         for idx_t in pos_idx:
             i = int(idx_t.item())
             ai = aids[i]
+            ti = tids[i]
+            mi = mids[i]
             pos_logit = sc * (zc[i] * za[i]).sum()
 
-            # 1. Mol -> Assay contrast across all distinct assays != ai
+            # 1. Mol -> Assay contrast across distinct assays != ai (excluding same protein target!)
             neg_a_mask = bank_aid != ai
+            if int(ti.item()) != 0:
+                neg_a_mask = neg_a_mask & ((bank_tid == 0) | (bank_tid != ti))
             if bool(neg_a_mask.any().item()):
                 neg_a_logits = sc * torch.matmul(bank_assay[neg_a_mask], zc[i])
                 all_l = torch.cat([pos_logit.unsqueeze(0), neg_a_logits], dim=0)
                 losses_m2a.append(-F.log_softmax(all_l, dim=0)[0])
 
-            # 2. Assay -> Mol contrast against in-assay inactives + cross-assay molecules
+            # 2. Assay -> Mol contrast against in-assay inactives + cross-assay molecules (excluding same mol_id!)
             neg_m_mask = ((k_aid == ai) & (k_y < 0.5)) | (k_aid != ai)
+            if int(mi.item()) != 0:
+                neg_m_mask = neg_m_mask & ((k_mid == 0) | (k_mid != mi))
             if bool(neg_m_mask.any().item()):
                 neg_m_logits = sc * torch.matmul(k_chem[neg_m_mask], za[i])
                 all_m = torch.cat([pos_logit.unsqueeze(0), neg_m_logits], dim=0)
@@ -1091,6 +1204,9 @@ class CrossAssayInfoNCEQueue:
         z_chem: torch.Tensor,
         assay_ids: torch.Tensor,
         y_cls: torch.Tensor,
+        *,
+        target_ids: Optional[torch.Tensor] = None,
+        mol_ids: Optional[torch.Tensor] = None,
     ) -> None:
         if not (torch.isfinite(z_assay).all() and torch.isfinite(z_chem).all()):
             return
@@ -1098,17 +1214,25 @@ class CrossAssayInfoNCEQueue:
         zc_c = z_chem.detach().cpu().float()
         aid_c = assay_ids.detach().cpu().long()
         y_c = y_cls.detach().cpu().float()
+        tid_c = target_ids.detach().cpu().long() if target_ids is not None else torch.zeros_like(aid_c)
+        mid_c = mol_ids.detach().cpu().long() if mol_ids is not None else torch.zeros_like(aid_c)
         if self.q_assay is None:
             self.q_assay = za_c[-self.max_size :]
             self.q_chem = zc_c[-self.max_size :]
             self.q_aid = aid_c[-self.max_size :]
             self.q_y = y_c[-self.max_size :]
+            self.q_tid = tid_c[-self.max_size :]
+            self.q_mid = mid_c[-self.max_size :]
         else:
             assert self.q_chem is not None and self.q_aid is not None and self.q_y is not None
             self.q_assay = torch.cat([self.q_assay, za_c], dim=0)[-self.max_size :]
             self.q_chem = torch.cat([self.q_chem, zc_c], dim=0)[-self.max_size :]
             self.q_aid = torch.cat([self.q_aid, aid_c], dim=0)[-self.max_size :]
             self.q_y = torch.cat([self.q_y, y_c], dim=0)[-self.max_size :]
+            q_tid_prev = self.q_tid if self.q_tid is not None else torch.zeros_like(self.q_aid[: len(self.q_aid) - len(aid_c)])
+            q_mid_prev = self.q_mid if self.q_mid is not None else torch.zeros_like(self.q_aid[: len(self.q_aid) - len(aid_c)])
+            self.q_tid = torch.cat([q_tid_prev, tid_c], dim=0)[-self.max_size :]
+            self.q_mid = torch.cat([q_mid_prev, mid_c], dim=0)[-self.max_size :]
 
 
 # ---------------------------------------------------------------------------
@@ -1165,11 +1289,11 @@ def _choose_counterfactual_kwargs(batch: Dict[str, Any], cf_tick: int) -> Tuple[
         if distinct_assays and (cf_tick % 2 == 1):
             return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": False}, True
         return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": True}, False
-    # fsmol_zeroshot: alternate assay_shuffle (forces assay dependence!) and random_gaussian (forces 3D dependence!)
-    # Never uses `zero` in MolPO Pass 2 (avoids sabotaging SMILES/assay text & zero-grad packer)!
+    # fsmol_zeroshot: alternate assay_shuffle (forces assay dependence!) and real-molecule shuffle
+    # (live gradient to packer without OOD random_gaussian scale inflation!).
     if distinct_assays and (cf_tick % 2 == 0):
         return {"perturb_mode": "none", "mirror_flip": False, "swap_pairs": False}, True
-    return {"perturb_mode": "random_gaussian", "mirror_flip": False, "swap_pairs": False}, False
+    return {"perturb_mode": "shuffle", "mirror_flip": False, "swap_pairs": False}, False
 
 
 _ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.IGNORECASE | re.DOTALL)
@@ -1735,22 +1859,36 @@ def build_optimizer_and_scheduler(
     max_steps: int,
     packer_lr_scale: float = 1.0,
     gate_lr_scale: float = 1.5,
+    stage1_warm_keys: Optional[set[str]] = None,
+    stage1_lr_scale: float = 0.15,
+    res_gate_lr_scale: float = 1.0,
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
     gate_params: List[nn.Parameter] = []
+    res_gate_params: List[nn.Parameter] = []
     chem_decay: List[nn.Parameter] = []
     chem_nodecay: List[nn.Parameter] = []
     packer_decay: List[nn.Parameter] = []
     packer_nodecay: List[nn.Parameter] = []
+    stage1_decay: List[nn.Parameter] = []
+    stage1_nodecay: List[nn.Parameter] = []
     llm_decay: List[nn.Parameter] = []
     llm_nodecay: List[nn.Parameter] = []
 
+    warm_set = stage1_warm_keys or set()
     for name, p in model.named_parameters():
         if not p.requires_grad:
+            continue
+        no_wd = _is_no_weight_decay_param(name, p)
+        if warm_set and name in warm_set and stage1_lr_scale < 0.999:
+            # Protect Stage-1 converged dual-encoder / packer / ESM-2 / chiral weights with gentle LR!
+            (stage1_nodecay if no_wd else stage1_decay).append(p)
+            continue
+        if "llm_res_gate" in name and res_gate_lr_scale < 0.999:
+            res_gate_params.append(p)
             continue
         if _is_gate_param(name):
             gate_params.append(p)
             continue
-        no_wd = _is_no_weight_decay_param(name, p)
         if name.startswith("llm."):
             (llm_nodecay if no_wd else llm_decay).append(p)
         elif name.startswith("packer.") and packer_lr_scale < 0.999:
@@ -1766,10 +1904,16 @@ def build_optimizer_and_scheduler(
     if gate_params:
         # Gentle 1.5x gate LR (1.0x in Stage 3) so q/k/v/o_proj align first without slamming gates shut!
         groups.append({"params": gate_params, "lr": lr * gate_lr_scale, "weight_decay": 0.0})
+    if res_gate_params:
+        groups.append({"params": res_gate_params, "lr": lr * res_gate_lr_scale, "weight_decay": 0.0})
     if packer_decay:
         groups.append({"params": packer_decay, "lr": lr * packer_lr_scale, "weight_decay": weight_decay})
     if packer_nodecay:
         groups.append({"params": packer_nodecay, "lr": lr * packer_lr_scale, "weight_decay": 0.0})
+    if stage1_decay:
+        groups.append({"params": stage1_decay, "lr": lr * stage1_lr_scale, "weight_decay": weight_decay})
+    if stage1_nodecay:
+        groups.append({"params": stage1_nodecay, "lr": lr * stage1_lr_scale, "weight_decay": 0.0})
     if llm_decay:
         groups.append({"params": llm_decay, "lr": llm_lr, "weight_decay": weight_decay})
     if llm_nodecay:
@@ -1826,7 +1970,86 @@ def train_main(args: argparse.Namespace) -> Path:
     )
     model = QuantumVisionLLM(cfg).to(device)
 
-    if args.init_packer_from:
+    stage1_warm_keys: set[str] = set()
+    eff_stage1_lr_scale = float(getattr(args, "stage1_lr_scale", 0.15))
+    stage1_warm_active = False
+
+    # Peek resumable checkpoint metadata FIRST so standalone `--resume-training` always rebuilds
+    # identical optimizer param groups even if `--init-from-stage1` was omitted on restart!
+    rt_ckpt: Optional[Dict[str, Any]] = None
+    if getattr(args, "resume_training", None) and Path(args.resume_training).exists():
+        rt_ckpt = torch.load(args.resume_training, map_location="cpu", weights_only=False)
+        saved_warm = rt_ckpt.get("stage1_warm_keys")
+        if isinstance(saved_warm, list) and saved_warm:
+            stage1_warm_keys = {str(k) for k in saved_warm}
+            stage1_warm_active = True
+            if rt_ckpt.get("stage1_lr_scale") is not None:
+                eff_stage1_lr_scale = float(rt_ckpt["stage1_lr_scale"])
+
+    if getattr(args, "init_from_stage1", None):
+        from quvis_pharm.distill import resolve_checkpoint_path
+
+        s1_path = resolve_checkpoint_path(args.init_from_stage1, cache_dir=args.cache_dir)
+        s1_ckpt = torch.load(s1_path, map_location="cpu", weights_only=False)
+        s1_state_raw = s1_ckpt.get("model_state") or {}
+        cur_sd = model.state_dict()
+        loadable_prefixes = ("packer.", "target_esm2_proj.", "eta_esm2", "heads.")
+        s1_matched = {
+            k: v
+            for k, v in s1_state_raw.items()
+            if (k.startswith(loadable_prefixes) or k == "eta_esm2")
+            and k in cur_sd
+            and tuple(cur_sd[k].shape) == tuple(v.shape)
+        }
+        _, unexpected_s1 = model.load_state_dict(s1_matched, strict=False)
+        # Protect ONLY parameters actually trained in Stage 1 (recorded in `trained_keys`) so
+        # untrained Stage-2-only packer paths (`diff_projs`, `ext_level_projs`, `aux_proj_*`,
+        # `slot_a/b_embed`) stay at full 1.0x LR for Chem-DeepStack alignment!
+        _s2_only_tokens = (
+            "fsmol_cls.", "fsmol_reg.", "stereo_cliff_cls.", "chidek_cls.", "llm_res_gate",
+            "diff_projs.", "global_pair_proj.", "ext_pair_", "ext_elec_pair_", "ext_unimol_pair_",
+            "chiral_frame_proj.", "chiral_frame_pair", "ext_level_projs.", "ext_token_bias",
+            "slot_a_embed", "slot_b_embed", "aux_proj_", "eta_ax", "eta_odd_pair",
+        )
+        s1_trained = s1_ckpt.get("trained_keys")
+        if not stage1_warm_keys:
+            if isinstance(s1_trained, list) and s1_trained:
+                stage1_warm_keys = {str(k) for k in s1_trained if str(k) in s1_matched and not any(tok in str(k) for tok in ("fsmol_cls.", "fsmol_reg.", "stereo_cliff_cls.", "chidek_cls.", "llm_res_gate"))}
+            else:
+                stage1_warm_keys = {
+                    k for k in s1_matched if not any(tok in k for tok in _s2_only_tokens)
+                }
+        stage1_warm_active = bool(stage1_warm_keys)
+        # Zero LLM residual gates so Step 0 of Stage 2 matches Stage 1 bit-for-bit!
+        # Keep chidek_llm_res_gate frozen at 0.0 (no assay text -> pure 0o optical rotation!).
+        with torch.no_grad():
+            if hasattr(model.heads, "fsmol_llm_res_gate"):
+                model.heads.fsmol_llm_res_gate.fill_(0.0)
+            if hasattr(model.heads, "cliff_llm_res_gate"):
+                model.heads.cliff_llm_res_gate.fill_(0.0)
+            if hasattr(model.heads, "chidek_llm_res_gate"):
+                model.heads.chidek_llm_res_gate.fill_(0.0)
+                model.heads.chidek_llm_res_gate.requires_grad_(False)
+        s1_d = s1_ckpt.get("d_hidden")
+        if s1_d is not None and int(s1_d) != int(model.d_hidden):
+            logger.warning(
+                "Stage-1 checkpoint d_hidden=%s != Stage-2 d_hidden=%d; loaded %d/%d shape-matched tensors (packer + d_atom heads).",
+                s1_d,
+                model.d_hidden,
+                len(s1_matched),
+                len(s1_state_raw),
+            )
+        else:
+            logger.info(
+                "Warm-started Stage 2 from Stage-1 dual encoder %s (%d/%d tensors loaded, %d protected at %.2fx LR, %d unexpected; LLM residual gates zeroed).",
+                s1_path,
+                len(s1_matched),
+                len(s1_state_raw),
+                len(stage1_warm_keys),
+                eff_stage1_lr_scale,
+                len(unexpected_s1),
+            )
+    elif args.init_packer_from:
         from quvis_pharm.distill import resolve_checkpoint_path
 
         init_path = resolve_checkpoint_path(args.init_packer_from, cache_dir=args.cache_dir)
@@ -1885,6 +2108,8 @@ def train_main(args: argparse.Namespace) -> Path:
             "benchmarks": benchmarks,
             "seed": args.seed,
             "max_steps": args.max_steps,
+            "init_from_stage1": str(args.init_from_stage1) if getattr(args, "init_from_stage1", None) else None,
+            "stage1_lr_scale": float(getattr(args, "stage1_lr_scale", 0.15)) if stage1_warm_keys else None,
             "distillation": (
                 {
                     "distill_targets": str(args.distill_targets),
@@ -1901,13 +2126,25 @@ def train_main(args: argparse.Namespace) -> Path:
         },
     )
 
+    # If resuming a Stage-1-warm-started run without re-passing --init-from-stage1, keep chidek_llm_res_gate frozen!
+    if stage == 2 and stage1_warm_active and hasattr(model.heads, "chidek_llm_res_gate"):
+        model.heads.chidek_llm_res_gate.requires_grad_(False)
+
     # Stage-aware optimizer scales:
-    # - Stage 2 (clean single-stage or resumed): packer_lr=1.0 (0.60 if warm-started from Stage 1), gate_lr=1.5x
-    # - Stage 3 (GRPO RLVR): low RLVR LRs + gate_lr_scale=1.0 so converged Stage-2 weights are never shocked!
-    packer_lr_scale = 0.60 if (stage == 2 and args.init_packer_from) else 1.0
+    # - Stage 2 warm-started from Stage 1: protect converged Stage-1 params (0.15x LR), keep LoRA
+    #   gentle (<= 2e-5 so Span-1 h_assay doesn't drift before Chem-DeepStack warms up!), and gently
+    #   open fsmol/cliff residual gates (0.5x LR).
+    packer_lr_scale = 0.60 if (stage == 2 and args.init_packer_from and not stage1_warm_active) else 1.0
     gate_lr_scale = 1.0 if stage == 3 else 1.5
     eff_lr = args.grpo_lr if stage == 3 else args.lr
-    eff_llm_lr = args.grpo_llm_lr if stage == 3 else args.llm_lr
+    eff_llm_lr = (
+        args.grpo_llm_lr
+        if stage == 3
+        else (min(float(args.llm_lr), 2e-5) if (stage == 2 and stage1_warm_active) else args.llm_lr)
+    )
+    eff_infonce_weight = (
+        min(float(args.infonce_weight), 0.10) if (stage == 2 and stage1_warm_active) else float(args.infonce_weight)
+    )
     opt, sched = build_optimizer_and_scheduler(
         model,
         lr=eff_lr,
@@ -1916,6 +2153,9 @@ def train_main(args: argparse.Namespace) -> Path:
         max_steps=args.max_steps,
         packer_lr_scale=packer_lr_scale,
         gate_lr_scale=gate_lr_scale,
+        stage1_warm_keys=stage1_warm_keys if (stage == 2 and stage1_warm_active) else None,
+        stage1_lr_scale=eff_stage1_lr_scale,
+        res_gate_lr_scale=0.50 if (stage == 2 and stage1_warm_active) else 1.0,
     )
 
     def _save_ckpt(path: Path, step: int, best_score: float, *, include_opt: bool = False) -> None:
@@ -1926,6 +2166,8 @@ def train_main(args: argparse.Namespace) -> Path:
             "best_step": step,
             "best_score": best_score,
             "benchmarks": benchmarks,
+            "stage1_warm_keys": sorted(stage1_warm_keys) if stage1_warm_active else [],
+            "stage1_lr_scale": float(eff_stage1_lr_scale) if stage1_warm_active else 1.0,
             "model_config": cfg.to_dict(),
             "model_state": model.trainable_state_dict(),
         }
@@ -1949,8 +2191,7 @@ def train_main(args: argparse.Namespace) -> Path:
     # Optional mid-stage resumable training state restoration (for Colab disconnect resilience!)
     start_step = 1
     resumed_best_score = -1e9
-    if getattr(args, "resume_training", None) and Path(args.resume_training).exists():
-        rt_ckpt = torch.load(args.resume_training, map_location="cpu", weights_only=False)
+    if rt_ckpt is not None:
         model.load_trainable_state_dict(rt_ckpt["model_state"], strict=False)
         try:
             if "optimizer_state" in rt_ckpt:
@@ -2057,7 +2298,18 @@ def train_main(args: argparse.Namespace) -> Path:
     val_bs = max(2, int(args.val_batch_size) if args.val_batch_size > 0 else args.batch_size)
     t0 = time.time()
     cf_gen = torch.Generator(device="cpu").manual_seed(args.seed + 999)
-    infonce_queue = CrossAssayInfoNCEQueue(max_size=int(args.infonce_queue_size)) if args.infonce_weight > 0.0 else None
+    infonce_queue = CrossAssayInfoNCEQueue(max_size=int(args.infonce_queue_size)) if eff_infonce_weight > 0.0 else None
+
+    # Step-0 Baseline Guard when Stage 2 warm-starts from converged Stage-1 dual encoder:
+    # evaluates & saves Step 0 as initial best.pt so Stage 2 can NEVER regress Stage 1!
+    if stage == 2 and stage1_warm_keys and (start_step == 1 or not best_path.exists()):
+        val_m0 = evaluate_validation_score(
+            model, val_records, cache, batch_size=val_bs, max_seq_len=args.max_seq_len,
+            prompt_mode=args.prompt_mode, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
+        )
+        best_score = float(val_m0["val_score"])
+        _save_ckpt(best_path, 0, best_score)
+        logger.info("[Stage2-Val step 0 (Stage-1 warm-start baseline)] %s", json.dumps({k: round(v, 4) for k, v in val_m0.items()}))
 
     for step in range(start_step, args.max_steps + 1):
         # Advance dynamic prompt_mode epoch every 250 steps so mixed with_smiles/blind re-samples cleanly!
@@ -2127,17 +2379,34 @@ def train_main(args: argparse.Namespace) -> Path:
                     fs_idx = torch.tensor(fs_pred["indices"], device=device, dtype=torch.long)
                     fs_aids = batch["targets"]["assay_ids"].to(device)[fs_idx]
                     fs_y = batch["targets"]["y_cls"].to(device)[fs_idx]
+                    t_cids = batch.get("target_chembl_ids") or []
+                    m_cids = batch.get("mol_ids") or []
+                    fs_tids = torch.tensor(
+                        [_assay_id_to_int(str(t_cids[i])) if i < len(t_cids) else 0 for i in fs_pred["indices"]],
+                        device=device,
+                        dtype=torch.long,
+                    )
+                    fs_mids = torch.tensor(
+                        [_assay_id_to_int(str(m_cids[i][0])) if (i < len(m_cids) and m_cids[i]) else 0 for i in fs_pred["indices"]],
+                        device=device,
+                        dtype=torch.long,
+                    )
                     nce_loss = infonce_queue.compute_loss(
                         fs_pred["z_assay"],
                         fs_pred["z_chem"],
                         fs_aids,
                         fs_y,
                         fs_pred["bilinear_scale"],
+                        target_ids=fs_tids,
+                        mol_ids=fs_mids,
                     )
                     if torch.isfinite(nce_loss):
                         step_nce_val += float(nce_loss.detach().item()) / float(grad_accum)
-                        loss_pass1 = loss_pass1 + (float(args.infonce_weight) * nce_loss) / float(grad_accum)
-                        infonce_queue.enqueue(fs_pred["z_assay"], fs_pred["z_chem"], fs_aids, fs_y)
+                        loss_pass1 = loss_pass1 + (eff_infonce_weight * nce_loss) / float(grad_accum)
+                        infonce_queue.enqueue(
+                            fs_pred["z_assay"], fs_pred["z_chem"], fs_aids, fs_y,
+                            target_ids=fs_tids, mol_ids=fs_mids,
+                        )
 
                 # Offline Teacher-to-Student Distillation (KL soft logits + 256-d cross-modal repr alignment!)
                 if (
@@ -2252,6 +2521,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cache-dir", type=str, default=None)
     p.add_argument("--out-dir", type=str, required=True)
     p.add_argument("--init-packer-from", type=str, default=None)
+    p.add_argument("--init-from-stage1", type=str, default=None, help="Warm-start Stage 2 with ALL converged Stage-1 dual-encoder weights (packer + ESM-2 + heads) & zeroed LLM residual gates.")
+    p.add_argument("--stage1-lr-scale", type=float, default=0.15, help="Protected LR multiplier for Stage-1 warm-started weights during Stage 2.")
     p.add_argument("--resume", type=str, default=None)
     p.add_argument("--resume-training", type=str, default=None, help="Auto-resume mid-stage checkpoint (weights + opt + sched + step).")
     p.add_argument("--seed", type=int, default=42)
