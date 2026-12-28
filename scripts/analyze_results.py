@@ -27,6 +27,9 @@ PRIMARY_METRICS: Dict[str, Tuple[str, bool, str]] = {
 SECONDARY_METRICS: Dict[str, List[Tuple[str, str]]] = {
     "fsmol_zeroshot": [
         ("auroc", "AUROC ↑"),
+        ("cap128_delta_auprc", "128-Cap ΔAUPRC ↑"),
+        ("src7_delta_auprc", "src7 ΔAUPRC ↑"),
+        ("non_src7_delta_auprc", "non-src7 ΔAUPRC ↑"),
         ("cliff_delta_auprc", "Cliff ΔAUPRC ↑"),
         ("within_assay_stereo_acc", "Within-Assay Stereo ↑"),
     ],
@@ -93,7 +96,7 @@ def aggregate_results(
     seed: int = 2026,
 ) -> Dict[str, Any]:
     payloads = _load_result_files(results_dir)
-    groups: Dict[Tuple[str, str, str, int, bool], Dict[int, Dict[str, Any]]] = defaultdict(dict)
+    groups: Dict[Tuple[str, str, str, int, bool, bool], Dict[int, Dict[str, Any]]] = defaultdict(dict)
     for pl in payloads:
         meta = pl["meta"]
         key = (
@@ -102,18 +105,20 @@ def aggregate_results(
             str(meta.get("bridge", "")),
             int(meta.get("stage", 1)),
             bool(meta.get("use_extensive_stream", True)),
+            bool(meta.get("no_pubchemdeberta", False)),
         )
         groups[key][int(meta.get("seed", 0))] = pl
 
     aggregated: Dict[str, Any] = {}
-    for (mode, arm, bridge, stage, use_ext), by_seed in sorted(groups.items()):
-        tag = f"{mode}__{arm}__{bridge}__s{stage}" + ("" if use_ext else "__noext")
+    for (mode, arm, bridge, stage, use_ext, no_bio), by_seed in sorted(groups.items()):
+        tag = f"{mode}__{arm}__{bridge}__s{stage}" + ("" if use_ext else "__noext") + ("__no_bio" if no_bio else "")
         entry: Dict[str, Any] = {
             "mode": mode,
             "arm": arm,
             "bridge": bridge,
             "stage": stage,
             "use_extensive_stream": use_ext,
+            "no_pubchemdeberta": no_bio,
             "seeds": sorted(by_seed.keys()),
             "benchmarks": {},
         }
@@ -146,26 +151,33 @@ def aggregate_results(
     raw_ps: List[float] = []
     seen_pairs: set[Tuple[str, str, str]] = set()
 
-    # Identify primary reference config (prefer highest stage chem_deepstack quantum_vision)
+    # Identify primary reference config (prefer stage1b_ensemble or highest stage chem_deepstack quantum_vision)
     ref_candidates = [
-        k for k in groups if k[1] == reference_arm and k[4] is True
+        k for k in groups if k[1] == reference_arm and k[4] is True and k[5] is False
     ]
-    ref_candidates.sort(key=lambda k: (1 if k[0] == "llm_full" else 0, 1 if k[2] == "chem_deepstack" else 0, k[3]), reverse=True)
+    ref_candidates.sort(
+        key=lambda k: (
+            2 if k[0] == "stage1b_ensemble" else (1 if k[0] == "llm_full" else 0),
+            1 if k[2] in ("v6_2_lgbm_cca_ensemble", "chem_deepstack") else 0,
+            k[3],
+        ),
+        reverse=True,
+    )
     primary_ref_key = ref_candidates[0] if ref_candidates else None
 
-    def _tag_of(k: Tuple[str, str, str, int, bool]) -> str:
-        m_k, a_k, b_k, st_k, ext_k = k
-        return f"{m_k}__{a_k}__{b_k}__s{st_k}" + ("" if ext_k else "__noext")
+    def _tag_of(k: Tuple[str, str, str, int, bool, bool]) -> str:
+        m_k, a_k, b_k, st_k, ext_k, nb_k = k
+        return f"{m_k}__{a_k}__{b_k}__s{st_k}" + ("" if ext_k else "__noext") + ("__no_bio" if nb_k else "")
 
     for base_key, base_seeds in sorted(groups.items()):
-        mode, arm, bridge, stage, use_ext = base_key
-        # Match against same-mode/stage chem_deepstack reference first, else same bridge, else primary reference
+        mode, arm, bridge, stage, use_ext, no_bio = base_key
         candidate_refs = [
-            (mode, reference_arm, "chem_deepstack", stage, True),
-            (mode, reference_arm, bridge, stage, True),
+            (mode, reference_arm, "chem_deepstack", stage, True, False),
+            (mode, reference_arm, bridge, stage, True, False),
         ]
         if primary_ref_key is not None and (
-            mode in ("baseline", "stage1_dual", "fast_probe")
+            mode in ("baseline", "stage1_dual", "stage1_v6_5fold", "fast_probe")
+            or no_bio
             or (mode == "llm_full" and arm == reference_arm and stage < primary_ref_key[3])
         ):
             candidate_refs.insert(0, primary_ref_key)

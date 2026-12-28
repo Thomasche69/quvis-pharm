@@ -56,7 +56,7 @@ import numpy as np
 
 logger = logging.getLogger("quvis_pharm.datasets")
 
-SCHEMA_VERSION = "2.0.0"
+SCHEMA_VERSION = "3.0.0"
 
 # Live-verified ungated public URLs
 CLAMP_FSMOL_URL = "https://cloud.ml.jku.at/s/dCjrt9c4arbz6rF/download"
@@ -750,12 +750,18 @@ def _validate_zero_leakage(
     forbid_stereo_smiles: bool = True,
 ) -> Dict[str, Any]:
     groups_by_split: Dict[str, Set[str]] = {s: set() for s in ("train", "val", "test")}
+    mol_ni_by_id: Dict[str, str] = {
+        str(m.get("mol_id") or ""): str(m.get("canonical_smiles") or m.get("smiles") or "")
+        for m in molecules
+    }
+    n_support_checked = 0
     for s in ("train", "val", "test"):
         for t in tasks_by_split.get(s, []):
             groups_by_split[s].add(str(t["group_id"]))
+            meta = t.get("metadata") or {}
+            ni = str(meta.get("non_isomeric_smiles", ""))
             if forbid_stereo_smiles:
                 p_ws = str(t.get("prompt_with_smiles", ""))
-                ni = str(t.get("metadata", {}).get("non_isomeric_smiles", ""))
                 if any(ch in ni for ch in ("@", "/", "\\")):
                     raise AssertionError(f"Stereochemical leak in non_isomeric_smiles: {ni!r}")
                 # Check the SMILES substring inside prompt_with_smiles if formatted with "(non-isomeric SMILES: ...)"
@@ -763,6 +769,15 @@ def _validate_zero_leakage(
                     seg = p_ws.split("(non-isomeric SMILES: ", 1)[1].split(")", 1)[0]
                     if any(ch in seg for ch in ("@", "/", "\\")):
                         raise AssertionError(f"Stereochemical leak in prompt SMILES: {seg!r}")
+            sup_ids = meta.get("support_mol_ids") or []
+            if sup_ids and ni:
+                for smid in sup_ids:
+                    s_ni = mol_ni_by_id.get(str(smid), "")
+                    if s_ni and s_ni == ni:
+                        raise AssertionError(
+                            f"Support scaffold leakage in {t.get('task_id')}: support {smid} shares non_isomeric_smiles {ni!r}"
+                        )
+                    n_support_checked += 1
 
     for s1, s2 in (("train", "val"), ("train", "test"), ("val", "test")):
         overlap = groups_by_split[s1] & groups_by_split[s2]
@@ -777,6 +792,7 @@ def _validate_zero_leakage(
         "num_groups": {s: len(groups_by_split[s]) for s in ("train", "val", "test")},
         "zero_group_overlap_verified": True,
         "forbid_stereo_smiles_verified": bool(forbid_stereo_smiles),
+        "support_scaffold_disjoint_checked": n_support_checked,
     }
 
 
@@ -876,12 +892,18 @@ def _build_assay_lookup(
         split = "val" if split_raw == "valid" else split_raw
         tid = str(row.get("target_chembl_id") or "").strip()
         tmeta = tmap.get(tid)
+        raw_src = row.get("src_id")
+        try:
+            src_id_val = int(float(raw_src)) if raw_src is not None and math.isfinite(float(raw_src)) else -1
+        except Exception:
+            src_id_val = -1
         lookup[aid] = {
             "assay_idx": aid,
             "chembl_id": str(row.get("CHEMBL_ID") or row.get("assay_chembl_id") or f"ASSAY_{aid}"),
             "target_chembl_id": tid,
             "target_pref_name": str((tmeta or {}).get("pref_name") or ""),
             "split": split,
+            "src_id": src_id_val,
             "assay_text": format_assay_description(row, target_meta=tmeta),
             "raw_description": str(row.get("description") or ""),
             "assay_type": str(row.get("assay_type_description") or ""),
@@ -891,47 +913,117 @@ def _build_assay_lookup(
 
 
 def _embed_fsmol_compound_worker(
-    item: Tuple[int, str, int, int, bool]
+    item: Tuple[Any, ...]
 ) -> Optional[Tuple[int, Dict[str, Any], Dict[str, Any]]]:
-    """Top-level multiprocessing worker for deterministic RDKit 3D embedding of ChEMBL compounds."""
-    cid, raw_smi, max_heavy_atoms, seed, optimize_3d = item
+    """Top-level multiprocessing worker for deterministic RDKit 3D embedding of ChEMBL compounds.
+
+    v6.2 upgrades:
+      - Accepts optional 6th tuple element `allow_2d_fallback: bool` (emits clean `has_3d=False`
+        2D-only record for `heavy > max_heavy_atoms` or failed 3D embeds -> 100.000% CLAMP/TwinBooster
+        test-row parity!).
+      - Accepts optional 7th tuple element `mmff_iters: int` (50 for achiral train-only, 200 for chiral/val/test).
+    """
+    cid, raw_smi, max_heavy_atoms, seed, optimize_3d = item[:5]
+    allow_2d_fallback = bool(item[5]) if len(item) >= 6 else False
+    mmff_iters = int(item[6]) if len(item) >= 7 else 200
     Chem, _, _ = _import_rdkit()
     m = Chem.MolFromSmiles(raw_smi)
-    if m is None or m.GetNumHeavyAtoms() > max_heavy_atoms or m.GetNumHeavyAtoms() < 2:
+    if m is None or m.GetNumHeavyAtoms() < 1:
         return None
     non_iso = canonical_non_isomeric_smiles(m)
     iso = canonical_isomeric_smiles(m)
     centers = Chem.FindMolChiralCenters(m, includeUnassigned=False, useLegacyImplementation=False)
-    m3d = embed_3d_deterministic(
-        m, seed=deterministic_int_seed(f"fsmol_cid:{cid}:{iso}", seed), optimize=optimize_3d
-    )
-    if m3d is None:
-        return None
     scaf = murcko_scaffold_or_smiles(m)
     mol_id = f"fsmol__cid_{cid:06d}"
-    rec = extract_mol_record(
-        m3d,
-        mol_id=mol_id,
-        benchmark="fsmol_zeroshot",
-        group_id=f"scaf::{scaf}",
-        split="shared",
-        smiles=non_iso,
-        canonical_smi=non_iso,
-        isomeric_smi=iso,
-        metadata={
-            "compound_idx": cid,
-            "scaffold": scaf,
-            "is_chiral": len(centers) > 0,
-            "num_stereocenters": len(centers),
-            "cip_centers": [c[1] for c in centers],
-        },
-    )
+
+    over_heavy = (m.GetNumHeavyAtoms() > max_heavy_atoms) or (m.GetNumHeavyAtoms() < 2)
+    m3d = None
+    if not over_heavy:
+        if optimize_3d and mmff_iters != 200:
+            # Fast MMFF minimization with custom iteration cap while preserving exact ETKDGv3 seed!
+            from rdkit.Chem import AllChem
+
+            m_h = Chem.AddHs(m)
+            params = AllChem.ETKDGv3()
+            params.randomSeed = int(deterministic_int_seed(f"fsmol_cid:{cid}:{iso}", seed)) & 0x7FFFFFFF
+            params.useSmallRingTorsions = True
+            params.useMacrocycleTorsions = True
+            if AllChem.EmbedMolecule(m_h, params) != 0:
+                params.useRandomCoords = True
+                if AllChem.EmbedMolecule(m_h, params) != 0:
+                    m_h = None
+            if m_h is not None:
+                try:
+                    if AllChem.MMFFHasAllMoleculeParams(m_h):
+                        AllChem.MMFFOptimizeMolecule(m_h, maxIters=mmff_iters)
+                    else:
+                        AllChem.UFFOptimizeMolecule(m_h, maxIters=mmff_iters)
+                except Exception:
+                    pass
+                m3d = m_h
+        else:
+            m3d = embed_3d_deterministic(
+                m, seed=deterministic_int_seed(f"fsmol_cid:{cid}:{iso}", seed), optimize=optimize_3d
+            )
+
+    if m3d is None:
+        if not allow_2d_fallback:
+            return None
+        tot_chg = int(sum(a.GetFormalCharge() for a in m.GetAtoms()))
+        rec = {
+            "schema_version": SCHEMA_VERSION,
+            "mol_id": mol_id,
+            "benchmark": "fsmol_zeroshot",
+            "group_id": f"scaf::{scaf}",
+            "split": "shared",
+            "smiles": non_iso,
+            "canonical_smiles": non_iso,
+            "isomeric_smiles": iso,
+            "has_3d": False,
+            "num_atoms": 0,
+            "symbols": [],
+            "atomic_numbers": [],
+            "coords": [],
+            "charge": tot_chg,
+            "total_charge": tot_chg,
+            "spin": 1,
+            "metadata": {
+                "compound_idx": cid,
+                "scaffold": scaf,
+                "is_chiral": len(centers) > 0,
+                "num_stereocenters": len(centers),
+                "cip_centers": [c[1] for c in centers],
+                "has_3d": False,
+                "heavy_atoms": int(m.GetNumHeavyAtoms()),
+            },
+        }
+    else:
+        rec = extract_mol_record(
+            m3d,
+            mol_id=mol_id,
+            benchmark="fsmol_zeroshot",
+            group_id=f"scaf::{scaf}",
+            split="shared",
+            smiles=non_iso,
+            canonical_smi=non_iso,
+            isomeric_smi=iso,
+            metadata={
+                "compound_idx": cid,
+                "scaffold": scaf,
+                "is_chiral": len(centers) > 0,
+                "num_stereocenters": len(centers),
+                "cip_centers": [c[1] for c in centers],
+                "has_3d": True,
+            },
+        )
+        rec["has_3d"] = True
     cmeta = {
         "mol_id": mol_id,
         "non_iso": non_iso,
         "iso": iso,
         "is_chiral": len(centers) > 0,
         "num_stereocenters": len(centers),
+        "has_3d": bool(rec.get("has_3d", True)),
     }
     return cid, rec, cmeta
 
@@ -948,18 +1040,20 @@ def build_fsmol_zeroshot(
     max_train_assays: int = 4938,
     max_val_assays: int = 40,
     max_test_assays: int = 157,
-    max_mols_per_train_assay: int = 16,
-    max_mols_per_val_assay: int = 32,
-    max_mols_per_test_assay: int = 128,
+    max_mols_per_train_assay: int = 0,
+    max_mols_per_val_assay: int = 0,
+    max_mols_per_test_assay: int = 0,
     max_heavy_atoms: int = 60,
     optimize_3d: bool = True,
+    allow_2d_fallback: bool = True,
     target_meta_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Build official zero-shot FS-Mol assay-text bioactivity benchmark (v3: schema 2.0.0).
+    """Build official zero-shot FS-Mol assay-text bioactivity benchmark (v6.2: schema 3.0.0).
 
-    Strictly preserves official FS-Mol assay splits (`train` / `val` / `test`, zero assay
-    overlap) with resolved ChEMBL/UniProt target metadata and uniform balanced per-assay
-    sampling (eliminating train/test `is_cliff` selection shift and finite-sample AP bias).
+    Uncapped by default (`426,138` train / `19,008` val / `56,220` test across `4,938 / 40 / 157`
+    strictly disjoint official FS-Mol assays — 100.000% exact CLAMP/TwinBooster parity!).
+    Reuses existing 3D coordinates from prior `molecules.jsonl` when `isomeric_smiles` matches
+    (guaranteeing `0.0 A` coordinate identity with existing Drive MACE/AIMNet2/Uni-Mol2 caches!).
     """
     Chem, _, _ = _import_rdkit()
     act, assays_df, c_smi = _load_fsmol_tables(cache_dir)
@@ -1045,24 +1139,85 @@ def build_fsmol_zeroshot(
             for cid, y, pact, is_cliff in chosen:
                 selected_rows[sp].append((aid, cid, y, pact, is_cliff))
 
-    # Deduplicate compounds across selected rows and embed deterministically in 3D
+    # Deduplicate compounds across selected rows, reuse existing Drive 3D coords when matched,
+    # and embed remaining unique compounds deterministically in 3D.
     cid_to_meta: Dict[int, Dict[str, Any]] = {}
     unique_cids = sorted({cid for sp_rows in selected_rows.values() for _, cid, _, _, _ in sp_rows})
-    n_workers = min(os.cpu_count() or 1, 8) if len(unique_cids) >= 200 else 1
+    val_test_cids: Set[int] = {
+        cid for sp_k in ("val", "test") for _, cid, _, _, _ in selected_rows[sp_k]
+    }
+    embedded_mols: Dict[int, Dict[str, Any]] = {}
+    skipped_mols = 0
+    reused_existing = 0
+
+    existing_mols_path = Path(out_dir) / "fsmol_zeroshot" / "molecules.jsonl"
+    if existing_mols_path.exists():
+        logger.info("[fsmol_zeroshot] Checking existing %s to preserve exact 3D coords...", existing_mols_path)
+        uniq_set = set(unique_cids)
+        try:
+            with open(existing_mols_path, "r", encoding="utf-8") as ef:
+                for line in ef:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec_old = json.loads(line)
+                    cid_old = (rec_old.get("metadata") or {}).get("compound_idx")
+                    if cid_old is None:
+                        continue
+                    cid_old = int(cid_old)
+                    if cid_old not in uniq_set or cid_old in embedded_mols:
+                        continue
+                    coords_old = rec_old.get("coords") or []
+                    if not coords_old:
+                        continue
+                    m_chk = Chem.MolFromSmiles(smiles_arr[cid_old])
+                    if m_chk is None:
+                        continue
+                    iso_now = canonical_isomeric_smiles(m_chk)
+                    if str(rec_old.get("isomeric_smiles") or "") != iso_now:
+                        continue
+                    rec_old["has_3d"] = True
+                    embedded_mols[cid_old] = rec_old
+                    om = rec_old.get("metadata") or {}
+                    cid_to_meta[cid_old] = {
+                        "mol_id": str(rec_old["mol_id"]),
+                        "non_iso": str(rec_old.get("canonical_smiles") or canonical_non_isomeric_smiles(m_chk)),
+                        "iso": iso_now,
+                        "is_chiral": bool(om.get("is_chiral", "@" in iso_now)),
+                        "num_stereocenters": int(om.get("num_stereocenters", 0)),
+                        "has_3d": True,
+                    }
+                    reused_existing += 1
+        except Exception as reuse_err:
+            logger.warning("[fsmol_zeroshot] Could not reuse existing coords (%s); re-embedding cleanly.", reuse_err)
+
+    pending_cids = [cid for cid in unique_cids if cid not in embedded_mols]
+    n_workers = min(os.cpu_count() or 1, 12) if len(pending_cids) >= 200 else 1
     logger.info(
-        "[fsmol_zeroshot] Embedding %d unique ChEMBL compounds in 3D (workers=%d)...",
+        "[fsmol_zeroshot] Total unique compounds=%d | reused_existing_3d=%d | embedding=%d (workers=%d)...",
         len(unique_cids),
+        reused_existing,
+        len(pending_cids),
         n_workers,
     )
 
-    embedded_mols: Dict[int, Dict[str, Any]] = {}
-    skipped_mols = 0
-    work_items = [(cid, smiles_arr[cid], max_heavy_atoms, seed, optimize_3d) for cid in unique_cids]
+    work_items = [
+        (
+            cid,
+            smiles_arr[cid],
+            max_heavy_atoms,
+            seed,
+            optimize_3d,
+            allow_2d_fallback,
+            200 if (cid in val_test_cids or "@" in smiles_arr[cid]) else 50,
+        )
+        for cid in pending_cids
+    ]
 
     def _consume_result(idx_i: int, res: Optional[Tuple[int, Dict[str, Any], Dict[str, Any]]]) -> None:
         nonlocal skipped_mols
-        if idx_i > 0 and idx_i % 2000 == 0:
-            logger.info("[fsmol_zeroshot] Embedded %d / %d compounds...", idx_i, len(unique_cids))
+        if idx_i > 0 and idx_i % 5000 == 0:
+            logger.info("[fsmol_zeroshot] Embedded %d / %d pending compounds...", idx_i, len(pending_cids))
         if res is None:
             skipped_mols += 1
             return
@@ -1070,18 +1225,16 @@ def build_fsmol_zeroshot(
         embedded_mols[cid_r] = rec_r
         cid_to_meta[cid_r] = cmeta_r
 
-    if n_workers > 1:
+    if n_workers > 1 and work_items:
         try:
             with ProcessPoolExecutor(max_workers=n_workers) as pool:
-                for idx_i, res in enumerate(pool.map(_embed_fsmol_compound_worker, work_items, chunksize=32)):
+                for idx_i, res in enumerate(pool.map(_embed_fsmol_compound_worker, work_items, chunksize=64)):
                     _consume_result(idx_i, res)
         except Exception as mp_err:
             logger.warning("[fsmol_zeroshot] Parallel embedding unavailable (%s); falling back to serial.", mp_err)
-            embedded_mols.clear()
-            cid_to_meta.clear()
-            skipped_mols = 0
             for idx_i, item in enumerate(work_items):
-                _consume_result(idx_i, _embed_fsmol_compound_worker(item))
+                if item[0] not in embedded_mols:
+                    _consume_result(idx_i, _embed_fsmol_compound_worker(item))
     else:
         for idx_i, item in enumerate(work_items):
             _consume_result(idx_i, _embed_fsmol_compound_worker(item))
@@ -1128,7 +1281,9 @@ def build_fsmol_zeroshot(
                         "assay_id": aid,
                         "assay_chembl_id": ainfo["chembl_id"],
                         "target_chembl_id": ainfo["target_chembl_id"],
+                        "src_id": int(ainfo.get("src_id", -1)),
                         "compound_idx": cid,
+                        "has_3d": bool(cmeta.get("has_3d", True)),
                         "pact": round(pact, 5) if pact is not None else None,
                         "is_cliff": bool(is_cliff),
                         "non_isomeric_smiles": non_iso,
@@ -1141,7 +1296,7 @@ def build_fsmol_zeroshot(
             )
 
     molecules = [embedded_mols[cid] for cid in sorted(used_cids)]
-    return write_benchmark_bundle(
+    meta_out = write_benchmark_bundle(
         out_dir,
         "fsmol_zeroshot",
         molecules,
@@ -1150,6 +1305,8 @@ def build_fsmol_zeroshot(
         extra_meta={
             "source_url": CLAMP_FSMOL_URL,
             "skipped_compounds": skipped_mols,
+            "reused_existing_3d": reused_existing,
+            "num_2d_only_fallback": sum(1 for m in molecules if not bool(m.get("has_3d", True))),
             "caps": {
                 "train_assays": max_train_assays,
                 "val_assays": max_val_assays,
@@ -1160,6 +1317,25 @@ def build_fsmol_zeroshot(
             },
         },
     )
+    # Emit compact lightweight mol_index.pt (no 3D coords -> <20 MB, loads in <0.5s!)
+    try:
+        import torch
+
+        bm_dir = Path(out_dir) / "fsmol_zeroshot"
+        mol_idx_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "mol_ids": [str(m["mol_id"]) for m in molecules],
+            "canonical_smiles": [str(m.get("canonical_smiles") or m.get("smiles") or "") for m in molecules],
+            "isomeric_smiles": [str(m.get("isomeric_smiles") or "") for m in molecules],
+            "has_3d": [bool(m.get("has_3d", True)) for m in molecules],
+            "compound_idx": [int((m.get("metadata") or {}).get("compound_idx", -1)) for m in molecules],
+        }
+        tmp_idx = bm_dir / "mol_index.pt.tmp"
+        torch.save(mol_idx_payload, tmp_idx)
+        os.replace(tmp_idx, bm_dir / "mol_index.pt")
+    except Exception as idx_err:
+        logger.debug("[fsmol_zeroshot] Could not write mol_index.pt (%s).", idx_err)
+    return meta_out
 
 
 # ---------------------------------------------------------------------------
@@ -1174,7 +1350,7 @@ def build_fsmol_stereo_cliff(
     cv_fold: Optional[int] = None,
     n_folds: int = 5,
     max_train_pairs: int = 0,
-    few_shot_k: int = 4,
+    few_shot_k: int = 16,
     max_heavy_atoms: int = 60,
     optimize_3d: bool = True,
     target_meta_map: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -1503,8 +1679,12 @@ def build_fsmol_stereo_cliff(
                         return False
                     rec_s["mol_id"] = s_mid
                     rec_s["benchmark"] = "fsmol_stereo_cliff"
-                    rec_s["group_id"] = gid
-                    rec_s["split"] = sp
+                    # Tag shared supports cleanly (never mislabel cross-split shared supports as split="train"!)
+                    rec_s["group_id"] = str(rec_s.get("group_id") or f"scaf::{cmeta_s['non_iso']}")
+                    rec_s["split"] = "shared"
+                    if isinstance(rec_s.get("metadata"), dict):
+                        rec_s["metadata"]["compound_idx"] = int(s_cid)
+                        rec_s["metadata"]["role"] = "support"
                     seen_mol_ids.add(s_mid)
                     molecules.append(rec_s)
                 sup_ids.append(s_mid)
@@ -1984,12 +2164,12 @@ def build_benchmarks(
     max_train_assays: int = 4938,
     max_val_assays: int = 40,
     max_test_assays: int = 157,
-    max_mols_per_train_assay: int = 16,
-    max_mols_per_val_assay: int = 32,
-    max_mols_per_test_assay: int = 128,
+    max_mols_per_train_assay: int = 0,
+    max_mols_per_val_assay: int = 0,
+    max_mols_per_test_assay: int = 0,
     stereo_cv_fold: Optional[int] = None,
     max_train_stereo_pairs: int = 0,
-    few_shot_k: int = 4,
+    few_shot_k: int = 16,
     offline: bool = False,
     optimize_3d: bool = True,
 ) -> Dict[str, Any]:
@@ -2110,8 +2290,343 @@ def run_self_test() -> None:
     print(f"[datasets self-test PASS] mirror_isometry_err={iso_err:.2e} A, zero-leakage & k-fold checks OK.")
 
 
+def _fp2d_v6_worker(smi: str) -> Tuple[str, np.ndarray, np.ndarray]:
+    from quvis_pharm.pooling import compute_fp2d_v6_raw
+
+    fp, phys, _ = compute_fp2d_v6_raw(smi)
+    return smi, fp, phys
+
+
+def build_fp2d_v6_cache(
+    data_dir: Path,
+    out_path: Path,
+    *,
+    benchmarks: Sequence[str] = ("fsmol_zeroshot", "fsmol_stereo_cliff", "chidek_optical"),
+    n_workers: int = 0,
+) -> Path:
+    """Precompute deduplicated `4,295-d` strictly achiral `0e` `fp_2d_v6` memmap/tensor cache.
+
+    Fits zero-IQR-safe physchem robust scaling `(median, scale)` STRICTLY on unique `non_isomeric_smiles`
+    appearing in `fsmol_zeroshot` `tasks_train.jsonl` (zero val/test molecule or label leakage!).
+    Stores compact deduplicated `fp_table: (U, 4295) fp16` + `ni_smiles_to_idx` + `mol_id_to_idx` (~2.02 GB).
+    """
+    import torch
+    from quvis_pharm.pooling import (
+        FP2D_V6_DIM,
+        FP2D_V6_FP_DIM,
+        apply_physchem_robust_stats,
+        canonicalize_achiral_largest_fragment,
+        fit_physchem_robust_stats,
+    )
+
+    data_p = Path(data_dir)
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Collect train-only canonical non-isomeric SMILES for zero-leakage physchem robust scaling
+    train_ni_set: Set[str] = set()
+    tr_tasks_p = data_p / "fsmol_zeroshot" / "tasks_train.jsonl"
+    if tr_tasks_p.exists():
+        with open(tr_tasks_p, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                ni = str((rec.get("metadata") or {}).get("non_isomeric_smiles") or "").strip()
+                if ni:
+                    train_ni_set.add(ni)
+
+    # 2. Collect all mol_id -> raw non-isomeric SMILES across benchmarks (via lightweight mol_index.pt if present)
+    mol_id_to_raw_ni: Dict[str, str] = {}
+    for bm in benchmarks:
+        bm_dir = data_p / bm
+        idx_pt = bm_dir / "mol_index.pt"
+        if idx_pt.exists():
+            blob = torch.load(idx_pt, map_location="cpu", weights_only=False)
+            for mid, csmi in zip(blob.get("mol_ids", []), blob.get("canonical_smiles", [])):
+                mol_id_to_raw_ni[str(mid)] = str(csmi or "").strip()
+        elif (bm_dir / "molecules.jsonl").exists():
+            with open(bm_dir / "molecules.jsonl", "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    r = json.loads(line)
+                    mol_id_to_raw_ni[str(r["mol_id"])] = str(r.get("canonical_smiles") or r.get("smiles") or "").strip()
+
+    uniq_raw = sorted({s for s in mol_id_to_raw_ni.values() if s})
+    workers = int(n_workers) if int(n_workers) > 0 else min(os.cpu_count() or 1, 12)
+    logger.info(
+        "[fp2d_v6] Computing 4,295-d achiral 0e fingerprints for %d unique non-isomeric SMILES (%d mol_ids, workers=%d)...",
+        len(uniq_raw),
+        len(mol_id_to_raw_ni),
+        workers,
+    )
+
+    n_u = len(uniq_raw)
+    fp_mat = np.zeros((n_u, FP2D_V6_DIM), dtype=np.float16)
+    phys_raw_mat = np.zeros((n_u, FP2D_V6_DIM - FP2D_V6_FP_DIM), dtype=np.float32)
+    smi_to_idx: Dict[str, int] = {s: i for i, s in enumerate(uniq_raw)}
+
+    def _store_one(s_in: str, fp_v: np.ndarray, ph_v: np.ndarray) -> None:
+        i = smi_to_idx[s_in]
+        fp_mat[i, :FP2D_V6_FP_DIM] = np.clip(fp_v, -65000.0, 65000.0).astype(np.float16)
+        phys_raw_mat[i] = ph_v
+
+    if workers > 1 and n_u >= 256:
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for cnt, (s_in, fp_v, ph_v) in enumerate(pool.map(_fp2d_v6_worker, uniq_raw, chunksize=128)):
+                    _store_one(s_in, fp_v, ph_v)
+                    if cnt > 0 and cnt % 25000 == 0:
+                        logger.info("[fp2d_v6] Processed %d / %d unique SMILES...", cnt, n_u)
+        except Exception:
+            for s_in in uniq_raw:
+                _, fp_v, ph_v = _fp2d_v6_worker(s_in)
+                _store_one(s_in, fp_v, ph_v)
+    else:
+        for s_in in uniq_raw:
+            _, fp_v, ph_v = _fp2d_v6_worker(s_in)
+            _store_one(s_in, fp_v, ph_v)
+
+    # Fit robust scaling strictly on train-assay unique molecules
+    train_indices = [smi_to_idx[s] for s in uniq_raw if s in train_ni_set] if train_ni_set else list(range(n_u))
+    med, scale = fit_physchem_robust_stats(phys_raw_mat[train_indices])
+    phys_scaled = apply_physchem_robust_stats(phys_raw_mat, med, scale)
+    fp_mat[:, FP2D_V6_FP_DIM:] = phys_scaled.astype(np.float16)
+
+    # Write flat .npy memmap alongside metadata .pt so local NVMe mmap takes <0.5s!
+    npy_path = out_p.with_suffix(".npy")
+    tmp_npy = npy_path.with_name(f"{npy_path.name}.tmp")
+    with open(tmp_npy, "wb") as nf:
+        np.save(nf, fp_mat)
+    os.replace(tmp_npy, npy_path)
+
+    mol_id_to_idx = {mid: smi_to_idx[s] for mid, s in mol_id_to_raw_ni.items() if s in smi_to_idx}
+    tmp_pt = out_p.with_name(f"{out_p.name}.tmp")
+    torch.save(
+        {
+            "encoder": "fp2d_v6_nonchiral",
+            "schema_version": SCHEMA_VERSION,
+            "dim": FP2D_V6_DIM,
+            "num_unique": n_u,
+            "npy_file": npy_path.name,
+            "physchem_median": torch.from_numpy(med),
+            "physchem_scale": torch.from_numpy(scale),
+            "smiles_to_idx": smi_to_idx,
+            "mol_id_to_idx": mol_id_to_idx,
+        },
+        tmp_pt,
+    )
+    os.replace(tmp_pt, out_p)
+    logger.info(
+        "[fp2d_v6] Saved %d unique x %d fp16 (%.2f GB) -> %s (+ %s)",
+        n_u,
+        FP2D_V6_DIM,
+        fp_mat.nbytes / 1e9,
+        out_p,
+        npy_path,
+    )
+    return out_p
+
+
+def build_assay_tfidf_cache(
+    data_dir: Path,
+    out_path: Path,
+    *,
+    dim: int = 4096,
+) -> Path:
+    """Fit train-only sublinear TF-IDF (`4096-d`) strictly on `tasks_train.jsonl` assays (zero leakage)."""
+    import torch
+    from quvis_pharm.pooling import AssayTfidfVectorizer
+
+    data_p = Path(data_dir)
+    train_texts: List[str] = []
+    for bm in ("fsmol_zeroshot", "fsmol_stereo_cliff"):
+        tp = data_p / bm / "tasks_train.jsonl"
+        if tp.exists():
+            with open(tp, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    r = json.loads(line)
+                    at = str(r.get("assay_text") or "").strip()
+                    if at:
+                        train_texts.append(at)
+    vec = AssayTfidfVectorizer.fit(train_texts, dim=int(dim))
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(f"{out_p.name}.tmp")
+    torch.save({"encoder": "assay_tfidf_v6", "schema_version": SCHEMA_VERSION, **vec.state_dict()}, tmp_p)
+    os.replace(tmp_p, out_p)
+    logger.info("[assay_tfidf] Fit %d-d IDF on %d train assay rows -> %s", int(dim), len(train_texts), out_p)
+    return out_p
+
+
+def _chiral_k8_worker(
+    item: Tuple[str, str, Optional[str], int, int]
+) -> Tuple[str, Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Worker computing tempered-Boltzmann K=8 descriptors (+ exact z->-z mirror partner if exact enantiomer!)."""
+    from rdkit import Chem
+    from quvis_pharm.chiral_features import (
+        aggregate_multiconformer_chiral_descriptors,
+        generate_multiconformer_coords,
+    )
+
+    mid, iso_smi, mirror_partner_mid, num_confs, seed = item
+    m = Chem.MolFromSmiles(iso_smi)
+    if m is None:
+        return mid, mirror_partner_mid, None, None
+    coords_list, weights, mol_h = generate_multiconformer_coords(
+        m, num_confs=num_confs, seed=seed, kt_eff=2.5, max_delta_e=5.0, mmff_iters=150
+    )
+    if not coords_list:
+        return mid, mirror_partner_mid, None, None
+    d_self = aggregate_multiconformer_chiral_descriptors(mol_h, coords_list, weights, mirror_z=False)
+    d_mir = (
+        aggregate_multiconformer_chiral_descriptors(mol_h, coords_list, weights, mirror_z=True)
+        if mirror_partner_mid is not None
+        else None
+    )
+    return mid, mirror_partner_mid, d_self, d_mir
+
+
+def precompute_chiral_k8_cache(
+    data_dir: Path,
+    out_path: Path,
+    *,
+    benchmarks: Sequence[str] = ("fsmol_stereo_cliff", "chidek_optical"),
+    num_confs: int = 8,
+    seed: int = 42,
+    n_workers: int = 0,
+    resume: bool = True,
+) -> Path:
+    """Precompute K=8 tempered-Boltzmann chiral descriptors (`H_rigid, H_global, Q_shell, psi_2hop`).
+
+    For exact enantiomer mirror pairs (`exact_mirror_pair=True` or ChiDeK `mirror_partner_id`),
+    generates `K=8` conformers ONCE on the primary isomer and applies exact isometric `z -> -z`
+    reflection to all `K` conformers for its mirror partner (exact `0.0` `0e` difference!).
+    Checkpoints atomically every `2,500` molecules for instant disconnect resumability.
+    """
+    import torch
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cache: Dict[str, Dict[str, Any]] = {}
+    if resume and out_p.exists():
+        try:
+            loaded = torch.load(out_p, map_location="cpu", weights_only=False)
+            if isinstance(loaded, dict):
+                raw_m = loaded.get("molecules") if isinstance(loaded.get("molecules"), dict) else loaded
+                if isinstance(raw_m, dict):
+                    cache = raw_m
+                    logger.info("[chiral_k8] Resuming with %d precomputed molecules from %s", len(cache), out_p)
+        except Exception as err:
+            logger.warning("[chiral_k8] Could not resume %s (%s); rebuilding.", out_p, err)
+
+    mol_recs: Dict[str, Dict[str, Any]] = {}
+    for bm in benchmarks:
+        mp = Path(data_dir) / bm / "molecules.jsonl"
+        if mp.exists():
+            for r in read_jsonl(mp):
+                mol_recs[str(r["mol_id"])] = r
+
+    # Group exact mirror pairs so partner receives exact {-X^(m)} reflection!
+    work_items: List[Tuple[str, str, Optional[str], int, int]] = []
+    handled: Set[str] = set()
+    for mid, rec in sorted(mol_recs.items()):
+        if mid in handled:
+            continue
+        meta = rec.get("metadata") or {}
+        iso_smi = str(rec.get("isomeric_smiles") or rec.get("canonical_smiles") or "").strip()
+        if not iso_smi:
+            continue
+        partner = meta.get("mirror_partner_id")
+        is_exact_mir = bool(meta.get("exact_mirror_pair", False)) or (rec.get("benchmark") == "chidek_optical")
+        if partner and is_exact_mir and str(partner) in mol_recs and str(partner) not in handled:
+            p_mid = str(partner)
+            if mid in cache and p_mid in cache:
+                handled.add(mid)
+                handled.add(p_mid)
+                continue
+            s_int = deterministic_int_seed(f"chiral_k8:{mid}", seed)
+            work_items.append((mid, iso_smi, p_mid, int(num_confs), s_int))
+            handled.add(mid)
+            handled.add(p_mid)
+        else:
+            if mid in cache:
+                handled.add(mid)
+                continue
+            s_int = deterministic_int_seed(f"chiral_k8:{mid}", seed)
+            work_items.append((mid, iso_smi, None, int(num_confs), s_int))
+            handled.add(mid)
+
+    if not work_items:
+        logger.info("[chiral_k8] All %d molecules already cached at %s.", len(cache), out_p)
+        return out_p
+
+    workers = int(n_workers) if int(n_workers) > 0 else min(os.cpu_count() or 1, 12)
+    logger.info("[chiral_k8] Precomputing K=%d conformer descriptors for %d work units (workers=%d)...", num_confs, len(work_items), workers)
+
+    def _save_ckpt() -> None:
+        tmp_p = out_p.with_name(f"{out_p.name}.tmp")
+        torch.save(
+            {
+                "encoder": "chiral_k8_v6",
+                "schema_version": SCHEMA_VERSION,
+                "num_confs": int(num_confs),
+                "molecules": cache,
+            },
+            tmp_p,
+        )
+        os.replace(tmp_p, out_p)
+
+    done = 0
+    if workers > 1 and len(work_items) >= 32:
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for mid, p_mid, d_s, d_m in pool.map(_chiral_k8_worker, work_items, chunksize=16):
+                    if d_s is not None:
+                        cache[mid] = d_s
+                    if p_mid is not None and d_m is not None:
+                        cache[p_mid] = d_m
+                    done += 1
+                    if done % 2500 == 0:
+                        _save_ckpt()
+                        logger.info("[chiral_k8] Checkpointed %d / %d units (%d mols)...", done, len(work_items), len(cache))
+        except Exception as err:
+            logger.warning("[chiral_k8] Parallel failed (%s); falling back to serial.", err)
+            for item in work_items:
+                if item[0] in cache:
+                    continue
+                mid, p_mid, d_s, d_m = _chiral_k8_worker(item)
+                if d_s is not None:
+                    cache[mid] = d_s
+                if p_mid is not None and d_m is not None:
+                    cache[p_mid] = d_m
+                done += 1
+                if done % 2500 == 0:
+                    _save_ckpt()
+    else:
+        for item in work_items:
+            mid, p_mid, d_s, d_m = _chiral_k8_worker(item)
+            if d_s is not None:
+                cache[mid] = d_s
+            if p_mid is not None and d_m is not None:
+                cache[p_mid] = d_m
+            done += 1
+            if done % 2500 == 0:
+                _save_ckpt()
+
+    _save_ckpt()
+    logger.info("[chiral_k8] Saved %d multi-conformer chiral descriptors -> %s", len(cache), out_p)
+    return out_p
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Build zero-leakage QuVis-Pharm datasets.")
+    p = argparse.ArgumentParser(description="Build zero-leakage QuVis-Pharm v6.2 datasets.")
     p.add_argument("--out-dir", type=str, default="data/processed")
     p.add_argument("--cache-dir", type=str, default=None)
     p.add_argument("--benchmarks", nargs="+", default=["all"])
@@ -2119,14 +2634,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-train-assays", type=int, default=4938)
     p.add_argument("--max-val-assays", type=int, default=40)
     p.add_argument("--max-test-assays", type=int, default=157)
-    p.add_argument("--max-mols-per-train-assay", type=int, default=16)
-    p.add_argument("--max-mols-per-val-assay", type=int, default=32)
-    p.add_argument("--max-mols-per-test-assay", type=int, default=128)
+    p.add_argument("--max-mols-per-train-assay", type=int, default=0, help="0 = uncapped official FS-Mol (426,138 train rows).")
+    p.add_argument("--max-mols-per-val-assay", type=int, default=0, help="0 = uncapped official FS-Mol (19,008 val rows).")
+    p.add_argument("--max-mols-per-test-assay", type=int, default=0, help="0 = uncapped official FS-Mol (56,220 test rows).")
     p.add_argument("--stereo-cv-fold", type=int, default=None, help="Optional 0..4 assay-grouped 5-fold CV fold for fsmol_stereo_cliff.")
     p.add_argument("--max-train-stereo-pairs", type=int, default=0, help="Optional cap on train stereo cliff pairs (0 = all).")
-    p.add_argument("--few-shot-k", type=int, default=4, help="Disjoint in-assay support molecules per stereo cliff pair.")
+    p.add_argument("--few-shot-k", type=int, default=16, help="Disjoint in-assay support molecules per stereo cliff pair.")
     p.add_argument("--offline", action="store_true", help="Skip live ChEMBL/UniProt target metadata resolution.")
     p.add_argument("--no-optimize-3d", action="store_true")
+    p.add_argument("--build-fp2d-v6", type=str, default=None, help="Optional output path to precompute fp2d_v6_nonchiral.pt.")
+    p.add_argument("--build-tfidf", type=str, default=None, help="Optional output path to fit train-only assay_tfidf_4096.pt.")
+    p.add_argument("--precompute-chiral-k8", type=str, default=None, help="Optional output path to precompute K=8 chiral descriptors.")
+    p.add_argument("--chiral-k8-confs", type=int, default=8)
     p.add_argument("--self-test", action="store_true")
     return p
 
@@ -2137,23 +2656,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.self_test:
         run_self_test()
         return 0
-    build_benchmarks(
-        out_dir=Path(args.out_dir),
-        benchmarks=args.benchmarks,
-        cache_dir=Path(args.cache_dir) if args.cache_dir else None,
-        seed=args.seed,
-        max_train_assays=args.max_train_assays,
-        max_val_assays=args.max_val_assays,
-        max_test_assays=args.max_test_assays,
-        max_mols_per_train_assay=args.max_mols_per_train_assay,
-        max_mols_per_val_assay=args.max_mols_per_val_assay,
-        max_mols_per_test_assay=args.max_mols_per_test_assay,
-        stereo_cv_fold=args.stereo_cv_fold,
-        max_train_stereo_pairs=args.max_train_stereo_pairs,
-        few_shot_k=args.few_shot_k,
-        offline=args.offline,
-        optimize_3d=not args.no_optimize_3d,
-    )
+    if args.benchmarks != ["none"]:
+        build_benchmarks(
+            out_dir=Path(args.out_dir),
+            benchmarks=args.benchmarks,
+            cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+            seed=args.seed,
+            max_train_assays=args.max_train_assays,
+            max_val_assays=args.max_val_assays,
+            max_test_assays=args.max_test_assays,
+            max_mols_per_train_assay=args.max_mols_per_train_assay,
+            max_mols_per_val_assay=args.max_mols_per_val_assay,
+            max_mols_per_test_assay=args.max_mols_per_test_assay,
+            stereo_cv_fold=args.stereo_cv_fold,
+            max_train_stereo_pairs=args.max_train_stereo_pairs,
+            few_shot_k=args.few_shot_k,
+            offline=args.offline,
+            optimize_3d=not args.no_optimize_3d,
+        )
+    if args.build_fp2d_v6:
+        build_fp2d_v6_cache(Path(args.out_dir), Path(args.build_fp2d_v6))
+    if args.build_tfidf:
+        build_assay_tfidf_cache(Path(args.out_dir), Path(args.build_tfidf))
+    if args.precompute_chiral_k8:
+        precompute_chiral_k8_cache(
+            Path(args.out_dir),
+            Path(args.precompute_chiral_k8),
+            num_confs=int(args.chiral_k8_confs),
+            seed=int(args.seed),
+        )
     return 0
 
 

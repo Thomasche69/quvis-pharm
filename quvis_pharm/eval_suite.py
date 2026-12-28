@@ -139,9 +139,9 @@ def compute_benchmark_metrics(benchmark: str, instances: Sequence[Dict[str, Any]
 
     if bm == "fsmol_stereo_cliff":
         y_cls = [float(x["y_true"]) for x in instances]
-        probs = [float(x["prob"]) for x in instances]
+        scores = [float(x["logit"]) if x.get("logit") is not None else float(x["prob"]) for x in instances]
         acc = float(np.mean([bool(x["correct"]) for x in instances]))
-        auroc = safe_auroc(y_cls, probs)
+        auroc = safe_auroc(y_cls, scores)
         pair_m = _compute_pair_consistency(instances)
         en = [x for x in instances if x.get("subset") == "enantiomer"]
         di = [x for x in instances if x.get("subset") == "diastereomer"]
@@ -174,11 +174,11 @@ def compute_benchmark_metrics(benchmark: str, instances: Sequence[Dict[str, Any]
 
     if bm == "chidek_optical":
         y_cls = [float(x["y_true"]) for x in instances]
-        probs = [float(x["prob"]) for x in instances]
+        scores = [float(x["logit"]) if x.get("logit") is not None else float(x["prob"]) for x in instances]
         pair_m = _compute_pair_consistency(instances)
         return {
             "acc": _finite_float(np.mean([bool(x["correct"]) for x in instances])),
-            "auroc": _finite_float(safe_auroc(y_cls, probs)),
+            "auroc": _finite_float(safe_auroc(y_cls, scores)),
             "mirror_consistency_rate": _finite_float(pair_m["mirror_consistency_rate"]),
             "mirror_both_correct_rate": _finite_float(pair_m["mirror_both_correct_rate"]),
             "mirror_prob_gap": _finite_float(pair_m["mirror_prob_gap"]),
@@ -285,6 +285,7 @@ def evaluate_benchmark_condition(
     seed: int,
     dtype_amp: torch.dtype,
     use_amp: bool,
+    clean_instances_ref: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
     bm = canonical_benchmark(benchmark)
     device = next(model.heads.parameters()).device
@@ -313,87 +314,153 @@ def evaluate_benchmark_condition(
     else:
         raise ValueError(f"Unknown control condition {control!r}")
 
-    ds = QuantumMolDataset(
-        records=records,
-        cache=cache,
-        prompt_mode=prompt_mode,
-        mol_id_override=mol_id_override,
-        smiles_override=smiles_override,
-        assay_text_override=assay_text_override,
-        target_id_override=target_id_override,
-        support_override=support_override,
-        seed=seed,
-    )
-    collator = QuantumBatchCollator(
-        mode=model.mode,
-        tokenizer=model.tokenizer,
-        max_seq_len=max_seq_len,
-        include_targets_in_lm=(bm == "pharm_instruct"),
-    )
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0, collate_fn=collator)
+    # Fast v6.2 optimization: on fsmol_zeroshot `mirror` control, strictly achiral molecules
+    # (||mace_0o|| <= 1e-4) have bit-exact identical outputs to `clean`! Copy directly and run
+    # mirror pass ONLY on chiral molecules!
+    n_total = len(records)
+    active_orig_indices: List[int] = list(range(n_total))
+    pre_copied: Dict[int, Dict[str, Any]] = {}
+    if (
+        bm == "fsmol_zeroshot"
+        and control == "mirror"
+        and clean_instances_ref is not None
+        and len(clean_instances_ref) == n_total
+        and getattr(model.cfg, "head_version", 5) >= 6
+        and cache.pool_mace_0o is not None
+    ):
+        chiral_indices: List[int] = []
+        for idx_r, rec in enumerate(records):
+            mids = rec.get("mol_ids") or []
+            mid0 = str(mids[0]) if mids else ""
+            m_idx = cache.pool_mace_mid_to_idx.get(mid0)
+            is_chiral_3d = False
+            if m_idx is not None and cache.pool_has_mace is not None and int(cache.pool_has_mace[m_idx].item()) > 0:
+                if float(cache.pool_mace_0o[m_idx].float().norm().item()) > 1e-4:
+                    is_chiral_3d = True
+            else:
+                meta = rec.get("metadata") or {}
+                is_chiral_3d = bool(meta.get("is_chiral", False))
+            if is_chiral_3d:
+                chiral_indices.append(idx_r)
+            else:
+                copied = dict(clean_instances_ref[idx_r])
+                copied["control"] = "mirror"
+                pre_copied[idx_r] = copied
+        active_orig_indices = chiral_indices
+        if pre_copied:
+            logger.info(
+                "[eval:%s:mirror] Skipped %d strictly achiral molecules (exact copy from clean); running mirror on %d chiral molecules.",
+                bm,
+                len(pre_copied),
+                len(active_orig_indices),
+            )
 
-    instances: List[Dict[str, Any]] = []
-    perturb_gen = torch.Generator(device="cpu").manual_seed(seed + 4242)
-    amp_device = "cuda" if device.type == "cuda" else "cpu"
-    model.eval()
-    try:
-        for batch in loader:
-            with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
-                out = model(
-                    batch,
-                    perturb_mode=model_perturb,
-                    mirror_flip=mirror_flip,
-                    generator=perturb_gen,
-                )
-            model.clear_bridge_context()
+    # Length-sort active indices for llm_full so GPU padding waste drops ~2x (restored to exact original order!)
+    if model.mode == "llm_full" and len(active_orig_indices) > batch_size:
+        def _est_len(orig_i: int) -> int:
+            a_s = assay_text_override[orig_i] if assay_text_override is not None else str(records[orig_i].get("assay_text") or "")
+            q_s = str(records[orig_i].get("question_with_smiles") or records[orig_i].get("prompt_with_smiles") or "")
+            return len(a_s) + len(q_s)
+        eval_order = sorted(active_orig_indices, key=_est_len)
+    else:
+        eval_order = active_orig_indices
 
-            bpred = out["preds_by_benchmark"].get(bm)
-            if bpred is None:
-                continue
-            idxs = bpred["indices"]
-            targets = batch["targets"]
+    sub_recs = [records[i] for i in eval_order]
+    sub_mol_ovr = [mol_id_override[i] for i in eval_order] if mol_id_override is not None else None
+    sub_smi_ovr = [smiles_override[i] for i in eval_order] if smiles_override is not None else None
+    sub_assay_ovr = [assay_text_override[i] for i in eval_order] if assay_text_override is not None else None
+    sub_tgt_ovr = [target_id_override[i] for i in eval_order] if target_id_override is not None else None
+    sub_sup_ovr = [support_override[i] for i in eval_order] if support_override is not None else None
 
-            if bm == "fsmol_zeroshot":
-                probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
-                pacts_pred = bpred["pact"].cpu().numpy() * 1.2 + 6.5
-                y_cls = targets["y_cls"][idxs].numpy()
-                y_reg = targets["y_reg"][idxs].numpy() * 1.2 + 6.5
-                for loc, i in enumerate(idxs):
-                    pr = float(probs[loc])
-                    yt = int(round(float(y_cls[loc])))
-                    yp = 1 if pr >= 0.5 else 0
-                    pt = float(y_reg[loc]) if math.isfinite(float(y_reg[loc])) else None
-                    instances.append(
-                        {
+    inst_by_orig: Dict[int, Dict[str, Any]] = dict(pre_copied)
+    if sub_recs:
+        ds = QuantumMolDataset(
+            records=sub_recs,
+            cache=cache,
+            prompt_mode=prompt_mode,
+            mol_id_override=sub_mol_ovr,
+            smiles_override=sub_smi_ovr,
+            assay_text_override=sub_assay_ovr,
+            target_id_override=sub_tgt_ovr,
+            support_override=sub_sup_ovr,
+            seed=seed,
+        )
+        collator = QuantumBatchCollator(
+            mode=model.mode,
+            tokenizer=model.tokenizer,
+            max_seq_len=max_seq_len,
+            include_targets_in_lm=(bm == "pharm_instruct"),
+        )
+        loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0, collate_fn=collator)
+
+        perturb_gen = torch.Generator(device="cpu").manual_seed(seed + 4242)
+        amp_device = "cuda" if device.type == "cuda" else "cpu"
+        model.eval()
+        cursor = 0
+        try:
+            for batch in loader:
+                b_len = len(batch["benchmarks"])
+                batch_orig_ids = eval_order[cursor : cursor + b_len]
+                cursor += b_len
+                with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                    out = model(
+                        batch,
+                        perturb_mode=model_perturb,
+                        mirror_flip=mirror_flip,
+                        generator=perturb_gen,
+                    )
+                model.clear_bridge_context()
+
+                bpred = out["preds_by_benchmark"].get(bm)
+                if bpred is None:
+                    continue
+                idxs = bpred["indices"]
+                targets = batch["targets"]
+
+                if bm == "fsmol_zeroshot":
+                    logits_np = bpred["logits"].detach().float().cpu().numpy()
+                    probs = 1.0 / (1.0 + np.exp(-np.clip(logits_np, -30.0, 30.0)))
+                    pacts_pred = bpred["pact"].detach().float().cpu().numpy() * 1.2 + 6.5
+                    y_cls = targets["y_cls"][idxs].numpy()
+                    y_reg = targets["y_reg"][idxs].numpy() * 1.2 + 6.5
+                    src_ids_b = batch.get("src_ids") or [-1] * b_len
+                    for loc, i in enumerate(idxs):
+                        lg = float(logits_np[loc])
+                        pr = float(probs[loc])
+                        yt = int(round(float(y_cls[loc])))
+                        yp = 1 if lg >= 0.0 else 0
+                        pt = float(y_reg[loc]) if math.isfinite(float(y_reg[loc])) else None
+                        inst_by_orig[batch_orig_ids[i]] = {
                             "sample_id": batch["task_ids"][i],
                             "benchmark": bm,
                             "prompt_mode": prompt_mode,
                             "control": control,
                             "assay_chembl_id": batch["assay_chembl_ids"][i],
+                            "src_id": int(src_ids_b[i]),
                             "is_cliff": bool(batch["is_cliffs"][i]),
                             "stereo_group_key": batch["stereo_group_keys"][i],
                             "y_true": yt,
                             "y_pred": yp,
+                            "logit": lg,
                             "prob": round(pr, 6),
                             "correct": bool(yp == yt),
                             "pact_true": round(pt, 5) if pt is not None else None,
                             "pact_pred": round(float(pacts_pred[loc]), 5),
                         }
-                    )
 
-            elif bm == "fsmol_stereo_cliff":
-                probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
-                dp_pred = bpred["delta_pact"].cpu().numpy() * 1.5
-                y_cls = targets["y_cls"][idxs].numpy()
-                y_reg = targets["y_reg"][idxs].numpy() * 1.5
-                for loc, i in enumerate(idxs):
-                    pr = float(probs[loc])
-                    yt = int(round(float(y_cls[loc])))
-                    # Strict tie guard: exact 0.5 logit = 0.0 -> consistent class 0 (exact 50% / 0% MCR for E(3) models)
-                    yp = 1 if pr > 0.5 + 1e-7 else 0
-                    dp_t = float(y_reg[loc]) if math.isfinite(float(y_reg[loc])) else None
-                    instances.append(
-                        {
+                elif bm == "fsmol_stereo_cliff":
+                    logits_np = bpred["logits"].detach().float().cpu().numpy()
+                    probs = 1.0 / (1.0 + np.exp(-np.clip(logits_np, -30.0, 30.0)))
+                    dp_pred = bpred["delta_pact"].detach().float().cpu().numpy() * 1.5
+                    y_cls = targets["y_cls"][idxs].numpy()
+                    y_reg = targets["y_reg"][idxs].numpy() * 1.5
+                    for loc, i in enumerate(idxs):
+                        lg = float(logits_np[loc])
+                        pr = float(probs[loc])
+                        yt = int(round(float(y_cls[loc])))
+                        yp = 1 if lg > 1e-7 else 0
+                        dp_t = float(y_reg[loc]) if math.isfinite(float(y_reg[loc])) else None
+                        inst_by_orig[batch_orig_ids[i]] = {
                             "sample_id": batch["task_ids"][i],
                             "benchmark": bm,
                             "prompt_mode": prompt_mode,
@@ -403,22 +470,23 @@ def evaluate_benchmark_condition(
                             "assay_chembl_id": batch["assay_chembl_ids"][i],
                             "y_true": yt,
                             "y_pred": yp,
+                            "logit": lg,
                             "prob": round(pr, 6),
                             "correct": bool(yp == yt),
                             "delta_pact_true": round(dp_t, 5) if dp_t is not None else None,
                             "delta_pact_pred": round(float(dp_pred[loc]), 5),
                         }
-                    )
 
-            elif bm == "chidek_optical":
-                probs = torch.sigmoid(bpred["logits"]).cpu().numpy()
-                y_cls = targets["y_cls"][idxs].numpy()
-                for loc, i in enumerate(idxs):
-                    pr = float(probs[loc])
-                    yt = int(round(float(y_cls[loc])))
-                    yp = 1 if pr > 0.5 + 1e-7 else 0
-                    instances.append(
-                        {
+                elif bm == "chidek_optical":
+                    logits_np = bpred["logits"].detach().float().cpu().numpy()
+                    probs = 1.0 / (1.0 + np.exp(-np.clip(logits_np, -30.0, 30.0)))
+                    y_cls = targets["y_cls"][idxs].numpy()
+                    for loc, i in enumerate(idxs):
+                        lg = float(logits_np[loc])
+                        pr = float(probs[loc])
+                        yt = int(round(float(y_cls[loc])))
+                        yp = 1 if lg > 1e-7 else 0
+                        inst_by_orig[batch_orig_ids[i]] = {
                             "sample_id": batch["task_ids"][i],
                             "benchmark": bm,
                             "prompt_mode": prompt_mode,
@@ -427,27 +495,26 @@ def evaluate_benchmark_condition(
                             "subset": batch["subsets"][i],
                             "y_true": yt,
                             "y_pred": yp,
+                            "logit": lg,
                             "prob": round(pr, 6),
                             "correct": bool(yp == yt),
                         }
-                    )
 
-            elif bm == "pharm_instruct":
-                lm_vec = out.get("lm_loss_per_sample")
-                for loc, i in enumerate(idxs):
-                    nll = float(lm_vec[i].detach().cpu().item()) if lm_vec is not None else 0.0
-                    instances.append(
-                        {
+                elif bm == "pharm_instruct":
+                    lm_vec = out.get("lm_loss_per_sample")
+                    for loc, i in enumerate(idxs):
+                        nll = float(lm_vec[i].detach().cpu().item()) if lm_vec is not None else 0.0
+                        inst_by_orig[batch_orig_ids[i]] = {
                             "sample_id": batch["task_ids"][i],
                             "benchmark": bm,
                             "prompt_mode": prompt_mode,
                             "control": control,
                             "lm_nll": round(nll, 6),
                         }
-                    )
-    finally:
-        model.clear_bridge_context()
+        finally:
+            model.clear_bridge_context()
 
+    instances = [inst_by_orig[i] for i in range(n_total) if i in inst_by_orig]
     return compute_benchmark_metrics(bm, instances), instances
 
 
@@ -619,7 +686,7 @@ def load_model_from_checkpoint(
     raw_cfg = ckpt.get("model_config") or {}
     cfg = ModelConfig.from_dict(raw_cfg)
     st = ckpt.get("model_state") or {}
-    # Auto-detect legacy v3 & v4 checkpoints for 100% lossless eval & distillation!
+    # Auto-detect legacy v3 / v4 / v5 checkpoints for 100% lossless eval & distillation!
     if "head_version" not in raw_cfg:
         if "heads.cliff_llm_proj.1.weight" in st or (
             isinstance(st.get("heads.fsmol_llm_proj.2.weight"), torch.Tensor)
@@ -632,9 +699,13 @@ def load_model_from_checkpoint(
             "heads.cliff_odd_proj.fc1.weight" in st
             and "heads.cliff_local_odd_scale" not in st
             and "heads.fsmol_assay_bow_proj.1.weight" not in st
+            and "heads.fsmol_chiral_scale" not in st
         ):
             cfg.head_version = 4
             logger.info("Auto-detected legacy v4 readout heads in %s; loading head_version=4.", checkpoint_path)
+        elif "heads.fsmol_bio_proj.1.weight" not in st and "heads.fsmol_chiral_scale" not in st:
+            cfg.head_version = 5
+            logger.info("Auto-detected legacy v5 readout heads in %s; loading head_version=5.", checkpoint_path)
     if eff_dtype is not None:
         cfg.dtype = eff_dtype
     if load_in_4bit is not None:
@@ -677,13 +748,29 @@ def run_evaluation(
     active_bms = parse_benchmark_list(benchmarks) if benchmarks else parse_benchmark_list(ckpt.get("benchmarks", ["all"]))
     tag = run_tag or f"{cfg.mode}_{cfg.arm}_{cfg.bridge}_s{ckpt.get('seed', seed)}"
 
+    disable_bio = not bool(cfg.feature_dims.has_assay_bio)
     cache = FeatureCacheStore()
-    cache.load_molecules_jsonl(data_dir, active_bms)
-    cache.load_cache_dir(cache_dir, active_bms, arm=cfg.arm)
+    has_pooled_on_disk = bool(cache_dir is not None and cache_dir.exists() and any(cache_dir.rglob("*_pooled*.pt")))
+    cache.load_molecules_jsonl(data_dir, active_bms, skip_fsmol_coords_if_indexed=has_pooled_on_disk)
+    cache.load_cache_dir(cache_dir, active_bms, arm=cfg.arm, disable_pubchemdeberta=disable_bio)
+
+    ckpt_stat = checkpoint_path.stat()
+    eval_fingerprint = {
+        "checkpoint": str(checkpoint_path.resolve()),
+        "ckpt_mtime_ns": int(ckpt_stat.st_mtime_ns),
+        "ckpt_size": int(ckpt_stat.st_size),
+        "ckpt_step": int(ckpt.get("step", ckpt.get("epochs", -1))),
+        "split": str(split),
+        "seed": int(seed),
+        "max_seq_len": int(max_seq_len),
+        "no_pubchemdeberta": bool(disable_bio),
+    }
 
     nested_summary: Dict[str, Any] = {}
     flat_metrics: Dict[str, float] = {}
-    all_instances: List[Dict[str, Any]] = []
+    clean_instances_only: List[Dict[str, Any]] = []
+    eval_cache_dir = out_dir / "eval_cache" / tag
+    eval_cache_dir.mkdir(parents=True, exist_ok=True)
 
     for bm in active_bms:
         records = load_task_records(data_dir, [bm], split=split)
@@ -699,25 +786,49 @@ def run_evaluation(
             for ctrl in controls:
                 if ctrl == "assay_shuffle" and bm == "chidek_optical":
                     continue
-                m_dict, inst_list = evaluate_benchmark_condition(
-                    model,
-                    bm,
-                    records,
-                    cache,
-                    prompt_mode=pm,
-                    control=ctrl,
-                    batch_size=batch_size,
-                    max_seq_len=max_seq_len,
-                    seed=seed,
-                    dtype_amp=dtype_amp,
-                    use_amp=use_amp,
-                )
+                ctrl_cache_p = eval_cache_dir / f"{split}__{bm}__{pm}__{ctrl}.json"
+                m_dict: Dict[str, float]
+                inst_list: List[Dict[str, Any]]
+                reused_cache = False
+                if ctrl_cache_p.exists():
+                    try:
+                        cached_c = json.loads(ctrl_cache_p.read_text(encoding="utf-8"))
+                        if cached_c.get("fingerprint") == eval_fingerprint and isinstance(cached_c.get("metrics"), dict):
+                            m_dict = cached_c["metrics"]
+                            inst_list = cached_c.get("instances") or []
+                            reused_cache = True
+                            logger.info("[%s | %s | %s] Reused verified cached control eval from %s", bm, pm, ctrl, ctrl_cache_p.name)
+                    except Exception:
+                        reused_cache = False
+                if not reused_cache:
+                    m_dict, inst_list = evaluate_benchmark_condition(
+                        model,
+                        bm,
+                        records,
+                        cache,
+                        prompt_mode=pm,
+                        control=ctrl,
+                        batch_size=batch_size,
+                        max_seq_len=max_seq_len,
+                        seed=seed,
+                        dtype_amp=dtype_amp,
+                        use_amp=use_amp,
+                        clean_instances_ref=(clean_inst if ctrl == "mirror" else None),
+                    )
+                    atomic_write_json(
+                        ctrl_cache_p,
+                        {
+                            "fingerprint": eval_fingerprint,
+                            "metrics": m_dict,
+                            "instances": inst_list if ctrl in ("clean", "mirror") else [],
+                        },
+                    )
                 nested_summary[bm][pm][ctrl] = m_dict
                 if ctrl == "clean":
                     clean_inst = inst_list
+                    clean_instances_only.extend(inst_list)
                 elif ctrl == "mirror":
                     mirror_inst = inst_list
-                all_instances.extend(inst_list)
                 for k, v in m_dict.items():
                     flat_metrics[f"{bm}_{ctrl}_{pm}_{k}"] = _finite_float(v)
                 logger.info("[%s | %s | %s] %s", bm, pm, ctrl, json.dumps({k: round(v, 4) for k, v in m_dict.items()}))
@@ -769,6 +880,7 @@ def run_evaluation(
             "use_pareto_fusion": bool(cfg.use_pareto_fusion),
             "use_extensive_stream": bool(cfg.use_extensive_stream),
             "use_uncertainty_weighting": bool(cfg.use_uncertainty_weighting),
+            "no_pubchemdeberta": bool(disable_bio),
             "seed": int(ckpt.get("seed", seed)),
             "split": split,
             "benchmarks": active_bms,
@@ -777,7 +889,7 @@ def run_evaluation(
         },
         "summary": nested_summary,
         "flat_metrics": flat_metrics,
-        "instances": all_instances,
+        "instances": clean_instances_only,
     }
     res_dir = out_dir / "results"
     res_dir.mkdir(parents=True, exist_ok=True)

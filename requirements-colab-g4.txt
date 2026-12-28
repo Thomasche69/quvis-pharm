@@ -21,4 +21,6 @@ e3nn>=0.4.4
 mace-torch>=0.3.15
 aimnet>=0.2.6
 unimol-tools>=0.1.6
+lightgbm>=4.3.0
+gradio>=4.44.0
 pytest>=8.0.0

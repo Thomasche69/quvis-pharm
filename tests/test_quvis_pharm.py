@@ -1992,15 +1992,24 @@ def test_v5_rebuild_review_regressions() -> None:
         out_dir = Path(tmp) / "ev_out"
         cache_dir.mkdir(parents=True, exist_ok=True)
         mols_sc, tasks_sc = [], {"train": [], "val": [], "test": []}
-        for idx, (sr, ss) in enumerate([("C[C@H](O)F", "C[C@@H](O)F"), ("C[C@H](N)Cl", "C[C@@H](N)Cl")]):
+        for idx, (sr, ss, sup_sr) in enumerate([("C[C@H](O)F", "C[C@@H](O)F", "CC[C@H](O)F"), ("C[C@H](N)Cl", "C[C@@H](N)Cl", "CC[C@H](N)Cl")]):
             mr = embed_3d_deterministic(Chem.MolFromSmiles(sr), seed=950 + idx)
-            assert mr is not None
+            sup_r = embed_3d_deterministic(Chem.MolFromSmiles(sup_sr), seed=970 + idx)
+            assert mr is not None and sup_r is not None
             ms = mirror_mol_z(mr)
+            sup_s = mirror_mol_z(sup_r)
             ni = canonical_non_isomeric_smiles(mr)
+            ni_sup = canonical_non_isomeric_smiles(sup_r)
             aid = f"CHEMBL_EV5_{idx}"
             mr_id, ms_id = f"ev5_{idx}_r", f"ev5_{idx}_s"
-            for mid, mo, iso_s in ((mr_id, mr, canonical_isomeric_smiles(mr)), (ms_id, ms, canonical_isomeric_smiles(ms))):
-                mols_sc.append(extract_mol_record(mo, mol_id=mid, benchmark="fsmol_stereo_cliff", group_id=f"assay::{aid}", split="test", smiles=ni, canonical_smi=ni, isomeric_smi=iso_s))
+            sr_id, ss_id = f"ev5_sup_{idx}_r", f"ev5_sup_{idx}_s"
+            for mid, mo, iso_s, sm_ni, gid_m, sp_m in (
+                (mr_id, mr, canonical_isomeric_smiles(mr), ni, f"assay::{aid}", "test"),
+                (ms_id, ms, canonical_isomeric_smiles(ms), ni, f"assay::{aid}", "test"),
+                (sr_id, sup_r, canonical_isomeric_smiles(sup_r), ni_sup, f"scaf::{ni_sup}", "shared"),
+                (ss_id, sup_s, canonical_isomeric_smiles(sup_s), ni_sup, f"scaf::{ni_sup}", "shared"),
+            ):
+                mols_sc.append(extract_mol_record(mo, mol_id=mid, benchmark="fsmol_stereo_cliff", group_id=gid_m, split=sp_m, smiles=sm_ni, canonical_smi=sm_ni, isomeric_smi=iso_s))
             for tag_o, ma, mb, yv, at in (("ab", mr_id, ms_id, 1, "A"), ("ba", ms_id, mr_id, 0, "B")):
                 tasks_sc["test"].append({
                     "task_id": f"ev5s_{idx}_{tag_o}", "benchmark": "fsmol_stereo_cliff", "split": "test", "group_id": f"assay::{aid}",
@@ -2012,7 +2021,7 @@ def test_v5_rebuild_review_regressions() -> None:
                         "pair_id": f"ev5p_{idx}", "subset": "enantiomer", "assay_chembl_id": aid,
                         "target_chembl_id": f"T_EV{idx}", "non_isomeric_smiles": ni,
                         "delta_pact": 2.0 if yv == 1 else -2.0,
-                        "support_mol_ids": [mr_id, ms_id], "support_labels": [1, 0], "support_pacts": [8.5, 4.5],
+                        "support_mol_ids": [sr_id, ss_id], "support_labels": [1, 0], "support_pacts": [8.5, 4.5],
                     },
                 })
         write_benchmark_bundle(data_dir, "fsmol_stereo_cliff", mols_sc, tasks_sc, forbid_stereo_smiles=True)

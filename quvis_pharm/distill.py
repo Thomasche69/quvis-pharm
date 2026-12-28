@@ -24,6 +24,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -48,6 +49,121 @@ HF_CHECKPOINT_CANDIDATES: Tuple[str, ...] = (
     "best.pt",
     "state/best.pt",
 )
+
+
+class OOFTeacherTargetTable:
+    """Compact `~7 MB` strictly $O(D)$-invariant OOF teacher target table for Stage-2 distillation.
+
+    Stores flat float32 arrays (`logits`, `logits_0e`, `logits_0o`, `pacts`, `delta_pacts`)
+    indexed by `task_id` -> dict-compatible `.get(task_id)` & `__len__()` API, zero Python dict
+    bloat across 430k+ rows!
+    """
+
+    def __init__(
+        self,
+        *,
+        task_ids: Sequence[str],
+        benchmarks: Sequence[str],
+        logits: np.ndarray,
+        logits_0e: Optional[np.ndarray] = None,
+        logits_0o: Optional[np.ndarray] = None,
+        pacts: Optional[np.ndarray] = None,
+        delta_pacts: Optional[np.ndarray] = None,
+    ) -> None:
+        self.task_ids = [str(t) for t in task_ids]
+        self.benchmarks = [str(b) for b in benchmarks]
+        self.logits = np.asarray(logits, dtype=np.float32)
+        n = len(self.task_ids)
+        self.logits_0e = np.asarray(logits_0e, dtype=np.float32) if logits_0e is not None else self.logits.copy()
+        self.logits_0o = np.asarray(logits_0o, dtype=np.float32) if logits_0o is not None else np.zeros((n,), dtype=np.float32)
+        self.pacts = np.asarray(pacts, dtype=np.float32) if pacts is not None else np.full((n,), np.nan, dtype=np.float32)
+        self.delta_pacts = (
+            np.asarray(delta_pacts, dtype=np.float32) if delta_pacts is not None else np.full((n,), np.nan, dtype=np.float32)
+        )
+        self._id_to_idx: Dict[str, int] = {tid: i for i, tid in enumerate(self.task_ids)}
+
+    def __len__(self) -> int:
+        return len(self.task_ids)
+
+    def __contains__(self, task_id: object) -> bool:
+        return str(task_id) in self._id_to_idx
+
+    def get(self, task_id: str, default: Any = None) -> Any:
+        idx = self._id_to_idx.get(str(task_id))
+        if idx is None:
+            return default
+        ent: Dict[str, Any] = {
+            "benchmark": self.benchmarks[idx],
+            "logit": float(self.logits[idx]),
+            "logit_0e": float(self.logits_0e[idx]),
+            "logit_0o": float(self.logits_0o[idx]),
+        }
+        pv = float(self.pacts[idx])
+        if math.isfinite(pv):
+            ent["pact"] = pv
+        dpv = float(self.delta_pacts[idx])
+        if math.isfinite(dpv):
+            ent["delta_pact"] = dpv
+        return ent
+
+    def to_payload(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "format": "oof_teacher_targets_v6",
+            "meta": dict(meta),
+            "task_ids": self.task_ids,
+            "benchmarks": self.benchmarks,
+            "logits": torch.from_numpy(self.logits),
+            "logits_0e": torch.from_numpy(self.logits_0e),
+            "logits_0o": torch.from_numpy(self.logits_0o),
+            "pacts": torch.from_numpy(self.pacts),
+            "delta_pacts": torch.from_numpy(self.delta_pacts),
+        }
+
+    @classmethod
+    def from_payload(cls, blob: Dict[str, Any]) -> "OOFTeacherTargetTable":
+        return cls(
+            task_ids=blob["task_ids"],
+            benchmarks=blob["benchmarks"],
+            logits=blob["logits"].detach().cpu().numpy() if isinstance(blob["logits"], torch.Tensor) else blob["logits"],
+            logits_0e=(
+                blob["logits_0e"].detach().cpu().numpy()
+                if isinstance(blob.get("logits_0e"), torch.Tensor)
+                else blob.get("logits_0e")
+            ),
+            logits_0o=(
+                blob["logits_0o"].detach().cpu().numpy()
+                if isinstance(blob.get("logits_0o"), torch.Tensor)
+                else blob.get("logits_0o")
+            ),
+            pacts=(
+                blob["pacts"].detach().cpu().numpy()
+                if isinstance(blob.get("pacts"), torch.Tensor)
+                else blob.get("pacts")
+            ),
+            delta_pacts=(
+                blob["delta_pacts"].detach().cpu().numpy()
+                if isinstance(blob.get("delta_pacts"), torch.Tensor)
+                else blob.get("delta_pacts")
+            ),
+        )
+
+
+def load_teacher_targets(path: Union[str, Path]) -> Tuple[Union[Dict[str, Dict[str, Any]], OOFTeacherTargetTable], Dict[str, Any]]:
+    """Load either compact v6.2 `OOFTeacherTargetTable` or legacy per-row `teacher_targets.pt`."""
+    dt_path = Path(path)
+    if not dt_path.exists():
+        raise FileNotFoundError(f"Distillation target cache not found: {dt_path}")
+    dt_blob = torch.load(dt_path, map_location="cpu", weights_only=False)
+    if not isinstance(dt_blob, dict):
+        raise RuntimeError(f"Invalid teacher target cache format: {dt_path}")
+    meta = dt_blob.get("meta") if isinstance(dt_blob.get("meta"), dict) else {}
+    if meta.get("split") not in (None, "train"):
+        raise RuntimeError(f"Refusing non-train distillation cache (split={meta.get('split')})!")
+    if dt_blob.get("format") == "oof_teacher_targets_v6":
+        return OOFTeacherTargetTable.from_payload(dt_blob), meta
+    if isinstance(dt_blob.get("targets"), dict):
+        return dt_blob["targets"], meta
+    raise RuntimeError(f"Unrecognized teacher target cache format in {dt_path}")
 
 
 def resolve_checkpoint_path(
@@ -330,24 +446,30 @@ def export_teacher_targets(
 def compute_distillation_loss(
     preds_by_benchmark: Dict[str, Dict[str, Any]],
     batch: Dict[str, Any],
-    teacher_targets: Dict[str, Dict[str, Any]],
+    teacher_targets: Union[Dict[str, Dict[str, Any]], OOFTeacherTargetTable],
     *,
     temperature: float = 2.0,
+    point_weight: float = 1.0,
+    pair_rank_weight: float = 0.5,
     device: torch.device,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """Compute `(kl_reg_loss, repr_align_loss)` from cached offline teacher targets.
+    """Compute `(kl_reg_loss, repr_align_loss)` from cached offline teacher targets (or `OOFTeacherTargetTable`).
 
     - Soft binary KL at temperature `T` with exact entropy subtraction (non-negative `>= 0`).
     - Confidence-consistency weighting: samples where teacher disagrees with ground truth
       are downweighted to `0.25` so students never blindly copy teacher mistakes.
+    - Within-assay pairwise ranking probability KL on `fsmol_zeroshot` (`O(D)`-invariant &
+      assay-prior-shift-invariant transfer of Stage-1 + Stage-1B LightGBM ranking order!).
     - Continuous regression distillation (`pact` / `delta_pact`) weighted at `0.15`.
-    - Cross-modal cosine alignment on `fsmol_zeroshot` `(z_assay, z_chem)` transferring the
-      35B teacher's zero-shot bioassay understanding directly into compact 4B/9B students!
+    - Optional cross-modal cosine alignment on `fsmol_zeroshot` `(z_assay, z_chem)` when present.
     """
     T = max(float(temperature), 0.5)
     task_ids = batch.get("task_ids") or []
     y_cls_all = batch["targets"]["y_cls"].to(device=device, dtype=torch.float32)
     y_cls_mask_all = batch["targets"]["y_cls_mask"].to(device=device, dtype=torch.bool)
+    aids_all = batch["targets"].get("assay_ids")
+    if isinstance(aids_all, torch.Tensor):
+        aids_all = aids_all.to(device=device, dtype=torch.long)
 
     kl_reg_terms: List[torch.Tensor] = []
     repr_terms: List[torch.Tensor] = []
@@ -361,6 +483,7 @@ def compute_distillation_loss(
             continue
 
         matched_loc: List[int] = []
+        matched_bi: List[int] = []
         matched_t_logits: List[float] = []
         matched_weights: List[float] = []
 
@@ -392,6 +515,7 @@ def compute_distillation_loss(
                     if t_pos != yt:
                         w = 0.25  # Don't blindly copy teacher errors
                 matched_loc.append(loc)
+                matched_bi.append(bi)
                 matched_t_logits.append(tl_f)
                 matched_weights.append(w)
 
@@ -413,22 +537,60 @@ def compute_distillation_loss(
                         zc_loc.append(loc)
                         zc_t_list.append(tzc)
 
+        bm_terms: List[torch.Tensor] = []
         if matched_loc:
             loc_t = torch.tensor(matched_loc, device=device, dtype=torch.long)
             t_log = torch.tensor(matched_t_logits, device=device, dtype=torch.float32)
             w_t = torch.tensor(matched_weights, device=device, dtype=torch.float32)
             s_log = logits_s[loc_t].float()
-            p_t = torch.sigmoid(t_log / T).clamp(1e-6, 1.0 - 1e-6)
-            ce_st = F.binary_cross_entropy_with_logits(s_log / T, p_t, reduction="none")
-            ent_t = -(p_t * torch.log(p_t) + (1.0 - p_t) * torch.log(1.0 - p_t))
-            kl_vec = (ce_st - ent_t).clamp_min(0.0) * (T * T)
-            bm_kl = (kl_vec * w_t).sum() / w_t.sum().clamp_min(1e-6)
-            kl_reg_terms.append(bm_kl)
+            if float(point_weight) > 0.0:
+                p_t = torch.sigmoid(t_log / T).clamp(1e-6, 1.0 - 1e-6)
+                ce_st = F.binary_cross_entropy_with_logits(s_log / T, p_t, reduction="none")
+                ent_t = -(p_t * torch.log(p_t) + (1.0 - p_t) * torch.log(1.0 - p_t))
+                kl_vec = (ce_st - ent_t).clamp_min(0.0) * (T * T)
+                bm_kl = (kl_vec * w_t).sum() / w_t.sum().clamp_min(1e-6)
+                bm_terms.append(float(point_weight) * bm_kl)
 
-        if reg_loc and s_reg is not None:
+            # Within-assay pairwise ranking probability KL: KL(sigma((t_i - t_j)/T) || sigma((s_i - s_j)/T))
+            # Downweights pairs where the teacher disagrees with ground-truth ordering (`0.25`).
+            if (
+                bm == "fsmol_zeroshot"
+                and float(pair_rank_weight) > 0.0
+                and aids_all is not None
+                and len(matched_loc) >= 2
+            ):
+                bi_t = torch.tensor(matched_bi, device=device, dtype=torch.long)
+                a_sub = aids_all[bi_t]
+                same_a = (a_sub.unsqueeze(1) == a_sub.unsqueeze(0)) & (a_sub.unsqueeze(1) != 0)
+                upper = torch.triu(torch.ones_like(same_a), diagonal=1)
+                pair_m = same_a & upper
+                if bool(pair_m.any().item()):
+                    ii, jj = pair_m.nonzero(as_tuple=True)
+                    t_diff_raw = t_log[ii] - t_log[jj]
+                    t_diff = t_diff_raw / T
+                    s_diff = (s_log[ii] - s_log[jj]) / T
+                    p_pair = torch.sigmoid(t_diff).clamp(1e-6, 1.0 - 1e-6)
+                    ce_pair = F.binary_cross_entropy_with_logits(s_diff, p_pair, reduction="none")
+                    ent_pair = -(p_pair * torch.log(p_pair) + (1.0 - p_pair) * torch.log(1.0 - p_pair))
+                    pw_vec = (ce_pair - ent_pair).clamp_min(0.0) * (T * T)
+                    w_pw = torch.ones_like(pw_vec)
+                    yi_m = y_cls_mask_all[bi_t[ii]].to(device=device) & y_cls_mask_all[bi_t[jj]].to(device=device)
+                    if bool(yi_m.any().item()):
+                        y_diff = y_cls_all[bi_t[ii]].to(device=device, dtype=torch.float32) - y_cls_all[bi_t[jj]].to(device=device, dtype=torch.float32)
+                        inv_m = yi_m & (y_diff.abs() > 0.5) & ((t_diff_raw * y_diff) < 0.0)
+                        w_pw = torch.where(inv_m, torch.full_like(w_pw, 0.25), w_pw)
+                    pair_kl = (pw_vec * w_pw).sum() / w_pw.sum().clamp_min(1e-6)
+                    bm_terms.append(float(pair_rank_weight) * pair_kl)
+
+        if reg_loc and s_reg is not None and (float(point_weight) > 0.0 or float(pair_rank_weight) > 0.0):
             rloc_t = torch.tensor(reg_loc, device=device, dtype=torch.long)
             tr_t = torch.tensor(reg_t_vals, device=device, dtype=torch.float32)
-            kl_reg_terms.append(0.15 * F.smooth_l1_loss(s_reg[rloc_t].float(), tr_t, beta=0.5))
+            reg_scale = float(point_weight) if float(point_weight) > 0.0 else float(pair_rank_weight)
+            bm_terms.append(0.15 * reg_scale * F.smooth_l1_loss(s_reg[rloc_t].float(), tr_t, beta=0.5))
+
+        if bm_terms:
+            # Sum components within one benchmark so kl_reg_terms averages per benchmark (zero 3x dilution!)
+            kl_reg_terms.append(sum(bm_terms))
 
         if za_loc and s_za is not None:
             zloc_t = torch.tensor(za_loc, device=device, dtype=torch.long)

@@ -25,6 +25,7 @@ import math
 import os
 import random
 import re
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -170,10 +171,24 @@ def _file_matches_encoder(fname: str, needed: Sequence[str]) -> bool:
     if not needed:
         return False
     low = fname.lower()
-    if any(skip in low for skip in ("esm2", "targets_esm", "fp2d", "assays_", "teacher_targets")):
+    if any(
+        skip in low
+        for skip in (
+            "esm2",
+            "targets_esm",
+            "fp2d",
+            "assays_",
+            "assay_tfidf",
+            "teacher_targets",
+            "oof_teacher",
+            "chiral_k8",
+            "_pooled",
+            "pooled_",
+        )
+    ):
         return False
     for enc in needed:
-        if enc == "mace" and "mace" in low:
+        if enc == "mace" and ("mace" in low or "support_l0" in low):
             return True
         if enc == "aimnet2" and "aimnet" in low:
             return True
@@ -184,26 +199,113 @@ def _file_matches_encoder(fname: str, needed: Sequence[str]) -> bool:
     return False
 
 
+def _extract_compound_idx_from_id(mol_id: str) -> Optional[int]:
+    """Parse integer `compound_idx` from canonical `fsmol__cid_012345` or `stereo_sup__cid_012345` IDs."""
+    m = re.search(r"__cid_(\d+)$", str(mol_id))
+    return int(m.group(1)) if m else None
+
+
 class FeatureCacheStore:
-    """In-memory store merging molecules.jsonl geometry with cached encoder `.pt` tensors + ESM-2 targets."""
+    """Memory-lean 2-Tier store (<=5.85 GB CPU RAM on full 240k-mol FS-Mol!).
+
+    - **Tier-1A (`fp_2d_v6`, `4,295-d fp16`):** Single flat deduplicated numpy array / memmap (~2.02 GB)
+      indexed by `mol_id` / `compound_idx` / `canonical_smiles` (falls back cleanly to legacy `2215-d`
+      `fp2d_nonchiral.pt` when `fp2d_v6_nonchiral.pt` is absent).
+    - **Tier-1B (`*_pooled.pt`, `1.28-1.52 GB`):** Flat contiguous tables (`mace_0e/0o/meta/elem_hist`,
+      `aim_0e/scalars`, `unimol_0e`) for 240k `fsmol_zeroshot` mols + shared `compound_idx` lookup
+      for `stereo_sup__cid_*` supports!
+    - **Tier-2 (`entries`, ~22.9k chiral/support mols):** Per-atom MACE/AIMNet2/UniMol2 + `support_l0`
+      + `chiral_k8.pt` tempered-Boltzmann descriptors (`h_rigid`, `h_global`, `q_shell`, `psi_2hop`).
+    - **Tier-3 (Assay & Target tables, ~0.11 GB):** `targets_esm2.pt`, `assays_pubchemdeberta.pt`,
+      `assay_tfidf_4096.pt`.
+    """
 
     def __init__(self) -> None:
         self.entries: Dict[str, Dict[str, Any]] = {}
-        self.raw_mol_meta: Dict[str, Dict[str, Any]] = {}
+        # Tier-1A: deduplicated 4,295-d achiral 0e fingerprints
+        self.fp2d_v6_mat: Optional[np.ndarray] = None  # (U, 4295) float16
+        self.fp2d_v6_mol_to_idx: Dict[str, int] = {}
+        self.fp2d_v6_smi_to_idx: Dict[str, int] = {}
+        self.fp2d_v6_cid_to_idx: Dict[int, int] = {}
+        self.fp2d_v6_dim: int = 0
+        self.fp2d_v6_physchem_median: Optional[np.ndarray] = None
+        self.fp2d_v6_physchem_scale: Optional[np.ndarray] = None
+        # Tier-1B: flat pooled quantum tables (GPU-gatherable!)
+        self.pool_mace_mid_to_idx: Dict[str, int] = {}
+        self.pool_mace_cid_to_idx: Dict[int, int] = {}
+        self.pool_mace_0e: Optional[torch.Tensor] = None       # (N, 960) fp16
+        self.pool_mace_0o: Optional[torch.Tensor] = None       # (N, 64) fp32
+        self.pool_mace_meta_0e: Optional[torch.Tensor] = None  # (N, 2) fp32
+        self.pool_elem_hist: Optional[torch.Tensor] = None     # (N, 16) fp16
+        self.pool_has_mace: Optional[torch.Tensor] = None      # (N,) uint8
+
+        self.pool_aim_mid_to_idx: Dict[str, int] = {}
+        self.pool_aim_cid_to_idx: Dict[int, int] = {}
+        self.pool_aim_0e: Optional[torch.Tensor] = None        # (N, 512) fp16
+        self.pool_aim_scalars: Optional[torch.Tensor] = None   # (N, 7) fp32
+        self.pool_has_aim: Optional[torch.Tensor] = None       # (N,) uint8
+
+        self.pool_uni_mid_to_idx: Dict[str, int] = {}
+        self.pool_uni_cid_to_idx: Dict[int, int] = {}
+        self.pool_unimol_0e: Optional[torch.Tensor] = None     # (N, 2*D_uni) fp16
+        self.pool_has_unimol: Optional[torch.Tensor] = None    # (N,) uint8
+        self.pool_unimol_dim: int = 0
+
+        # Tier-2: K=8 multi-conformer chiral descriptors (h_rigid, h_global, q_shell, psi_2hop)
+        self.chiral_k8: Dict[str, Dict[str, Any]] = {}
+
+        # Tier-3: Target ESM-2 + PubChemDeBERTa bioassay + Train-fit TF-IDF 4096
         self.target_esm2: Dict[str, torch.Tensor] = {}
         self.target_esm2_dim: int = 0
+        self.assay_bio: Dict[str, torch.Tensor] = {}
+        self.assay_bio_dim: int = 0
+        self.assay_tfidf: Optional[Any] = None  # AssayTfidfVectorizer
+        self.assay_bow_dim: int = 2048
+        self._mol_smiles: Dict[str, str] = {}
 
     def _ensure(self, mol_id: str) -> Dict[str, Any]:
         if mol_id not in self.entries:
             self.entries[mol_id] = {"mol_id": mol_id}
         return self.entries[mol_id]
 
-    def load_molecules_jsonl(self, data_dir: Path, benchmarks: Sequence[str]) -> int:
+    def load_molecules_jsonl(
+        self,
+        data_dir: Path,
+        benchmarks: Sequence[str],
+        *,
+        skip_fsmol_coords_if_indexed: bool = False,
+    ) -> int:
         loaded = 0
         seen_paths: set[Path] = set()
         for raw_bm in benchmarks:
             for dname in dict.fromkeys((raw_bm, canonical_benchmark(raw_bm))):
-                p = Path(data_dir) / dname / "molecules.jsonl"
+                bm_dir = Path(data_dir) / dname
+                idx_pt = bm_dir / "mol_index.pt"
+                # Memory-lean fast path for 240k fsmol_zeroshot when Tier-1B pooled tables are used!
+                if (
+                    skip_fsmol_coords_if_indexed
+                    and canonical_benchmark(dname) == "fsmol_zeroshot"
+                    and idx_pt.exists()
+                    and idx_pt not in seen_paths
+                ):
+                    seen_paths.add(idx_pt)
+                    blob = torch.load(idx_pt, map_location="cpu", weights_only=False)
+                    for mid, csmi in zip(blob.get("mol_ids", []), blob.get("canonical_smiles", [])):
+                        mid_s = str(mid)
+                        csmi_s = str(csmi or "")
+                        self._mol_smiles[mid_s] = csmi_s
+                        e = self._ensure(mid_s)
+                        e["canonical_smiles"] = csmi_s
+                        e["smiles"] = csmi_s
+                        loaded += 1
+                    logger.info(
+                        "Fast-loaded %d molecule index entries from %s (skipping 3D coords for Tier-1B pooled mode).",
+                        loaded,
+                        idx_pt,
+                    )
+                    break
+
+                p = bm_dir / "molecules.jsonl"
                 if p.exists() and p not in seen_paths:
                     seen_paths.add(p)
                     with open(p, "r", encoding="utf-8") as f:
@@ -214,11 +316,15 @@ class FeatureCacheStore:
                             rec = json.loads(line)
                             mid = str(rec["mol_id"])
                             e = self._ensure(mid)
-                            e["z"] = torch.tensor(rec["atomic_numbers"], dtype=torch.long)
-                            e["pos"] = torch.tensor(rec["coords"], dtype=torch.float32)
-                            e["canonical_smiles"] = rec.get("canonical_smiles") or rec.get("smiles") or ""
-                            e["smiles"] = rec.get("smiles") or e["canonical_smiles"]
-                            self.raw_mol_meta[mid] = rec
+                            z_list = rec.get("atomic_numbers") or []
+                            c_list = rec.get("coords") or []
+                            if z_list and c_list and bool(rec.get("has_3d", True)):
+                                e["z"] = torch.tensor(z_list, dtype=torch.long)
+                                e["pos"] = torch.tensor(c_list, dtype=torch.float32)
+                            csmi = str(rec.get("canonical_smiles") or rec.get("smiles") or "")
+                            e["canonical_smiles"] = csmi
+                            e["smiles"] = str(rec.get("smiles") or csmi)
+                            self._mol_smiles[mid] = csmi
                             loaded += 1
                     break
         return loaded
@@ -266,15 +372,376 @@ class FeatureCacheStore:
             return None
         return self.target_esm2.get(str(target_chembl_id).strip())
 
-    def ensure_fp2d(self, cache_dir: Optional[Path], *, arm: str = "quantum_vision") -> int:
-        """Populate strictly non-chiral 0e 2D scaffold fingerprints (`fp_2d`, 2215-d) for `quantum_vision`.
+    def load_assay_bio(self, cache_dir: Optional[Path], *, disabled: bool = False) -> int:
+        """Load cached `PubChemDeBERTa` bioassay embeddings (`assays_pubchemdeberta.pt`) if present."""
+        if disabled or cache_dir is None or not Path(cache_dir).exists():
+            return 0
+        cdir = Path(cache_dir)
+        cand_files = sorted(
+            [p for p in cdir.rglob("*.pt") if "pubchemdeberta" in p.name.lower() or "assay_bio" in p.name.lower()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for pt_path in cand_files:
+            try:
+                blob = torch.load(pt_path, map_location="cpu", weights_only=False)
+            except Exception as exc:
+                logger.warning("Skipping unreadable PubChemDeBERTa cache %s: %s", pt_path, exc)
+                continue
+            if not isinstance(blob, dict) or not isinstance(blob.get("embeddings"), dict):
+                continue
+            embs = blob["embeddings"]
+            cnt = 0
+            for k, v in embs.items():
+                if isinstance(v, torch.Tensor) and v.numel() > 0:
+                    ks = sys.intern(str(k).strip())
+                    if ks not in self.assay_bio:
+                        self.assay_bio[ks] = v.detach().cpu()
+                        self.assay_bio_dim = int(v.numel())
+                        cnt += 1
+            if cnt > 0:
+                logger.info(
+                    "Loaded %d PubChemDeBERTa bioassay embeddings (dim=%d, model=%s) from %s.",
+                    cnt,
+                    self.assay_bio_dim,
+                    blob.get("model_name", "?"),
+                    pt_path,
+                )
+                return cnt
+        return 0
 
-        Computed strictly from non-isomeric `canonical_smiles` with `use_chirality=False`
-        (Morgan ECFP4 count + MACCS), deduplicated by non-isomeric SMILES so every stereoisomer
-        pair gets bit-exact identical `fp_2d` (zero 2D stereo leakage!). Cached to
-        `cache_dir / "fp2d_nonchiral.pt"` in float16 (~200 MB for 48k molecules).
-        """
-        if arm != "quantum_vision" or not self.entries:
+    def get_assay_bio(self, span1_text: str, raw_assay_text: str = "") -> Optional[torch.Tensor]:
+        if not self.assay_bio:
+            return None
+        s1 = str(span1_text or "").strip()
+        if s1 and s1 in self.assay_bio:
+            return self.assay_bio[s1].float()
+        raw = str(raw_assay_text or "").strip()
+        if raw and raw in self.assay_bio:
+            return self.assay_bio[raw].float()
+        return None
+
+    def load_assay_tfidf(self, cache_dir: Optional[Path]) -> bool:
+        """Load train-fit 4,096-d sublinear TF-IDF vectorizer (`assay_tfidf_4096.pt`) if present."""
+        if cache_dir is None or not Path(cache_dir).exists():
+            return False
+        from quvis_pharm.pooling import AssayTfidfVectorizer
+
+        cdir = Path(cache_dir)
+        cand_files = sorted(
+            [p for p in cdir.rglob("*.pt") if "assay_tfidf" in p.name.lower()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for pt_path in cand_files:
+            try:
+                blob = torch.load(pt_path, map_location="cpu", weights_only=False)
+                if isinstance(blob, dict) and "idf" in blob and "dim" in blob:
+                    self.assay_tfidf = AssayTfidfVectorizer.from_state_dict(blob)
+                    self.assay_bow_dim = int(self.assay_tfidf.dim)
+                    logger.info("Loaded train-fit AssayTfidfVectorizer (dim=%d) from %s.", self.assay_bow_dim, pt_path)
+                    return True
+            except Exception as exc:
+                logger.warning("Skipping unreadable TF-IDF cache %s: %s", pt_path, exc)
+        return False
+
+    def compute_assay_bow(self, assay_text: str) -> torch.Tensor:
+        if self.assay_tfidf is not None:
+            return torch.from_numpy(self.assay_tfidf.transform(assay_text))
+        return torch.from_numpy(compute_hashed_assay_bow(assay_text, dim=int(self.assay_bow_dim)))
+
+    def load_fp2d_v6(self, cache_dir: Optional[Path]) -> int:
+        """Load Tier-1A deduplicated `4,295-d fp16` `fp2d_v6_nonchiral.pt` + `.npy` if present."""
+        if cache_dir is None or not Path(cache_dir).exists():
+            return 0
+        cdir = Path(cache_dir)
+        cands = sorted(
+            [p for p in cdir.rglob("fp2d_v6*.pt")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for pt_path in cands:
+            try:
+                blob = torch.load(pt_path, map_location="cpu", weights_only=False)
+                if not isinstance(blob, dict) or str(blob.get("encoder") or "") != "fp2d_v6_nonchiral":
+                    continue
+                npy_name = str(blob.get("npy_file") or pt_path.with_suffix(".npy").name)
+                npy_path = pt_path.parent / npy_name
+                if not npy_path.exists():
+                    continue
+                # Memory-map read-only when on local filesystem (instant <0.1s, zero copy!)
+                mat = np.load(npy_path, mmap_mode="r")
+                self.fp2d_v6_mat = mat
+                self.fp2d_v6_dim = int(mat.shape[1])
+                self.fp2d_v6_smi_to_idx = {str(k): int(v) for k, v in (blob.get("smiles_to_idx") or {}).items()}
+                self.fp2d_v6_mol_to_idx = {str(k): int(v) for k, v in (blob.get("mol_id_to_idx") or {}).items()}
+                for mid_k, idx_v in self.fp2d_v6_mol_to_idx.items():
+                    cid = _extract_compound_idx_from_id(mid_k)
+                    if cid is not None and cid not in self.fp2d_v6_cid_to_idx:
+                        self.fp2d_v6_cid_to_idx[cid] = idx_v
+                if isinstance(blob.get("physchem_median"), torch.Tensor):
+                    self.fp2d_v6_physchem_median = blob["physchem_median"].detach().cpu().numpy().astype(np.float32)
+                if isinstance(blob.get("physchem_scale"), torch.Tensor):
+                    self.fp2d_v6_physchem_scale = blob["physchem_scale"].detach().cpu().numpy().astype(np.float32)
+                logger.info(
+                    "Loaded Tier-1A fp2d_v6 table (%d unique x %d fp16, %d mol_ids) from %s",
+                    mat.shape[0],
+                    mat.shape[1],
+                    len(self.fp2d_v6_mol_to_idx),
+                    pt_path,
+                )
+                return len(self.fp2d_v6_mol_to_idx)
+            except Exception as exc:
+                logger.warning("Skipping unreadable fp2d_v6 cache %s: %s", pt_path, exc)
+        return 0
+
+    def lookup_fp2d_v6_idx(self, mol_id: str, canonical_smiles: str = "") -> int:
+        if self.fp2d_v6_mat is None:
+            return -1
+        idx = self.fp2d_v6_mol_to_idx.get(mol_id)
+        if idx is not None:
+            return idx
+        cid = _extract_compound_idx_from_id(mol_id)
+        if cid is not None and cid in self.fp2d_v6_cid_to_idx:
+            return self.fp2d_v6_cid_to_idx[cid]
+        csmi = canonical_smiles or self._mol_smiles.get(mol_id, "")
+        if csmi and csmi in self.fp2d_v6_smi_to_idx:
+            return self.fp2d_v6_smi_to_idx[csmi]
+        return -1
+
+    def load_pooled_quantum_caches(self, cache_dir: Optional[Path], *, arm: str = "quantum_vision") -> int:
+        """Load Tier-1B flat pooled MACE / AIMNet2 / Uni-Mol2 caches (`*_pooled.pt`) if present."""
+        if cache_dir is None or not Path(cache_dir).exists():
+            return 0
+        needed = _needed_encoders_for_arm(arm)
+        if not needed:
+            return 0
+        cdir = Path(cache_dir)
+        loaded_files = 0
+        pt_files = sorted(
+            [p for p in cdir.rglob("*.pt") if "pooled" in p.name.lower()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for pt_path in pt_files:
+            try:
+                blob = torch.load(pt_path, map_location="cpu", weights_only=False)
+            except Exception as exc:
+                logger.warning("Skipping unreadable pooled cache %s: %s", pt_path, exc)
+                continue
+            if not isinstance(blob, dict):
+                continue
+            fmt = str(blob.get("format") or "")
+            mids = [str(x) for x in (blob.get("mol_ids") or [])]
+            if not mids:
+                continue
+            if fmt == "tier1b_mace_pooled" and "mace" in needed and self.pool_mace_0e is None:
+                self.pool_mace_0e = blob["mace_0e"]
+                self.pool_mace_0o = blob["mace_0o"]
+                self.pool_mace_meta_0e = blob["mace_meta_0e"]
+                self.pool_elem_hist = blob["elem_hist"]
+                self.pool_has_mace = blob["has_mace"]
+                self.pool_mace_mid_to_idx = {mid: i for i, mid in enumerate(mids)}
+                for i, mid in enumerate(mids):
+                    cid = _extract_compound_idx_from_id(mid)
+                    if cid is not None and cid not in self.pool_mace_cid_to_idx:
+                        self.pool_mace_cid_to_idx[cid] = i
+                loaded_files += 1
+                logger.info("Loaded Tier-1B pooled MACE (%d mols, valid=%d) from %s", len(mids), int(self.pool_has_mace.sum().item()), pt_path)
+            elif fmt == "tier1b_aimnet2_pooled" and "aimnet2" in needed and self.pool_aim_0e is None:
+                self.pool_aim_0e = blob["aim_0e"]
+                self.pool_aim_scalars = blob["aim_scalars"]
+                self.pool_has_aim = blob["has_aim"]
+                self.pool_aim_mid_to_idx = {mid: i for i, mid in enumerate(mids)}
+                for i, mid in enumerate(mids):
+                    cid = _extract_compound_idx_from_id(mid)
+                    if cid is not None and cid not in self.pool_aim_cid_to_idx:
+                        self.pool_aim_cid_to_idx[cid] = i
+                loaded_files += 1
+                logger.info("Loaded Tier-1B pooled AIMNet2 (%d mols, valid=%d) from %s", len(mids), int(self.pool_has_aim.sum().item()), pt_path)
+            elif fmt == "tier1b_unimol_pooled" and "unimol2" in needed and self.pool_unimol_0e is None:
+                self.pool_unimol_0e = blob["unimol_0e"]
+                self.pool_has_unimol = blob["has_unimol"]
+                self.pool_unimol_dim = int(self.pool_unimol_0e.shape[-1])
+                self.pool_uni_mid_to_idx = {mid: i for i, mid in enumerate(mids)}
+                for i, mid in enumerate(mids):
+                    cid = _extract_compound_idx_from_id(mid)
+                    if cid is not None and cid not in self.pool_uni_cid_to_idx:
+                        self.pool_uni_cid_to_idx[cid] = i
+                loaded_files += 1
+                logger.info("Loaded Tier-1B pooled Uni-Mol (%d mols, dim=%d, valid=%d) from %s", len(mids), self.pool_unimol_dim, int(self.pool_has_unimol.sum().item()), pt_path)
+        return loaded_files
+
+    def load_chiral_k8(self, cache_dir: Optional[Path]) -> int:
+        """Load Tier-2 multi-conformer K=8 chiral descriptors (`chiral_k8*.pt`) if present."""
+        if cache_dir is None or not Path(cache_dir).exists():
+            return 0
+        cdir = Path(cache_dir)
+        cands = sorted(
+            [p for p in cdir.rglob("*chiral_k8*.pt")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        loaded = 0
+        for pt_path in cands:
+            try:
+                blob = torch.load(pt_path, map_location="cpu", weights_only=False)
+                if not isinstance(blob, dict):
+                    continue
+                mols = blob.get("molecules") if isinstance(blob.get("molecules"), dict) else blob
+                if not isinstance(mols, dict):
+                    continue
+                for mid, d in mols.items():
+                    if isinstance(d, dict) and str(mid) not in self.chiral_k8:
+                        self.chiral_k8[str(mid)] = d
+                        loaded += 1
+                if loaded > 0:
+                    logger.info("Loaded %d K=8 multi-conformer chiral descriptors from %s.", loaded, pt_path)
+                    break
+            except Exception as exc:
+                logger.warning("Skipping unreadable chiral_k8 cache %s: %s", pt_path, exc)
+        return loaded
+
+    @property
+    def has_tier1b_pooled(self) -> bool:
+        return (
+            self.pool_mace_0e is not None
+            or self.pool_aim_0e is not None
+            or self.pool_unimol_0e is not None
+            or self.fp2d_v6_mat is not None
+        )
+
+    def gather_tier1b_batch(self, mol_ids: Sequence[str], device: torch.device) -> Dict[str, torch.Tensor]:
+        """Fast vectorized Tier-1A + Tier-1B gather for `B` molecule IDs (Stage-1 & Stage-1B fast path!)."""
+        B = len(mol_ids)
+        fp_d = self.fp2d_v6_dim if self.fp2d_v6_mat is not None else 2215
+        uni_d = self.pool_unimol_dim if self.pool_unimol_dim > 0 else 1024
+
+        fp2d = torch.zeros((B, fp_d), dtype=torch.float32)
+        has_2d = torch.zeros((B,), dtype=torch.float32)
+        mace_0e = torch.zeros((B, 960), dtype=torch.float32)
+        mace_0o = torch.zeros((B, 64), dtype=torch.float32)
+        mace_meta_0e = torch.zeros((B, 2), dtype=torch.float32)
+        elem_hist = torch.zeros((B, 16), dtype=torch.float32)
+        has_mace = torch.zeros((B,), dtype=torch.float32)
+        aim_0e = torch.zeros((B, 512), dtype=torch.float32)
+        aim_scalars = torch.zeros((B, 7), dtype=torch.float32)
+        has_aim = torch.zeros((B,), dtype=torch.float32)
+        unimol_0e = torch.zeros((B, uni_d), dtype=torch.float32)
+        has_unimol = torch.zeros((B,), dtype=torch.float32)
+
+        # Vectorized Tier-1A fp2d gather
+        if self.fp2d_v6_mat is not None:
+            fp_rows: List[int] = []
+            fp_dst: List[int] = []
+            for b, mid in enumerate(mol_ids):
+                idx = self.lookup_fp2d_v6_idx(mid)
+                if idx >= 0:
+                    fp_rows.append(idx)
+                    fp_dst.append(b)
+            if fp_rows:
+                arr_sub = np.asarray(self.fp2d_v6_mat[fp_rows], dtype=np.float32)
+                dst_t = torch.tensor(fp_dst, dtype=torch.long)
+                fp2d[dst_t] = torch.from_numpy(arr_sub)
+                has_2d[dst_t] = 1.0
+        else:
+            for b, mid in enumerate(mol_ids):
+                ent = self.entries.get(mid)
+                if ent is not None and isinstance(ent.get("fp_2d"), torch.Tensor):
+                    fv = ent["fp_2d"].float().reshape(-1)
+                    n_c = min(fv.numel(), fp_d)
+                    fp2d[b, :n_c] = fv[:n_c]
+                    if float(fv.abs().max().item()) > 0.0:
+                        has_2d[b] = 1.0
+
+        # Vectorized Tier-1B MACE gather
+        if self.pool_mace_0e is not None and self.pool_has_mace is not None:
+            m_src: List[int] = []
+            m_dst: List[int] = []
+            for b, mid in enumerate(mol_ids):
+                idx = self.pool_mace_mid_to_idx.get(mid)
+                if idx is None:
+                    cid = _extract_compound_idx_from_id(mid)
+                    if cid is not None:
+                        idx = self.pool_mace_cid_to_idx.get(cid)
+                if idx is not None and int(self.pool_has_mace[idx].item()) > 0:
+                    m_src.append(idx)
+                    m_dst.append(b)
+            if m_src:
+                s_t = torch.tensor(m_src, dtype=torch.long)
+                d_t = torch.tensor(m_dst, dtype=torch.long)
+                mace_0e[d_t] = self.pool_mace_0e[s_t].float()
+                assert self.pool_mace_0o is not None and self.pool_mace_meta_0e is not None and self.pool_elem_hist is not None
+                mace_0o[d_t] = self.pool_mace_0o[s_t].float()
+                mace_meta_0e[d_t] = self.pool_mace_meta_0e[s_t].float()
+                elem_hist[d_t] = self.pool_elem_hist[s_t].float()
+                has_mace[d_t] = 1.0
+
+        # Vectorized Tier-1B AIMNet2 gather
+        if self.pool_aim_0e is not None and self.pool_has_aim is not None:
+            a_src: List[int] = []
+            a_dst: List[int] = []
+            for b, mid in enumerate(mol_ids):
+                idx = self.pool_aim_mid_to_idx.get(mid)
+                if idx is None:
+                    cid = _extract_compound_idx_from_id(mid)
+                    if cid is not None:
+                        idx = self.pool_aim_cid_to_idx.get(cid)
+                if idx is not None and int(self.pool_has_aim[idx].item()) > 0:
+                    a_src.append(idx)
+                    a_dst.append(b)
+            if a_src:
+                s_t = torch.tensor(a_src, dtype=torch.long)
+                d_t = torch.tensor(a_dst, dtype=torch.long)
+                assert self.pool_aim_scalars is not None
+                aim_0e[d_t] = self.pool_aim_0e[s_t].float()
+                aim_scalars[d_t] = self.pool_aim_scalars[s_t].float()
+                has_aim[d_t] = 1.0
+
+        # Vectorized Tier-1B Uni-Mol gather
+        if self.pool_unimol_0e is not None and self.pool_has_unimol is not None:
+            u_src: List[int] = []
+            u_dst: List[int] = []
+            for b, mid in enumerate(mol_ids):
+                idx = self.pool_uni_mid_to_idx.get(mid)
+                if idx is None:
+                    cid = _extract_compound_idx_from_id(mid)
+                    if cid is not None:
+                        idx = self.pool_uni_cid_to_idx.get(cid)
+                if idx is not None and int(self.pool_has_unimol[idx].item()) > 0:
+                    u_src.append(idx)
+                    u_dst.append(b)
+            if u_src:
+                s_t = torch.tensor(u_src, dtype=torch.long)
+                d_t = torch.tensor(u_dst, dtype=torch.long)
+                unimol_0e[d_t] = self.pool_unimol_0e[s_t].float()
+                has_unimol[d_t] = 1.0
+
+        def _mv(t: torch.Tensor) -> torch.Tensor:
+            return t.to(device, non_blocking=True) if device.type != "cpu" else t
+
+        return {
+            "fp2d": _mv(fp2d),
+            "has_2d": _mv(has_2d),
+            "mace_0e": _mv(mace_0e),
+            "mace_0o": _mv(mace_0o),
+            "mace_meta_0e": _mv(mace_meta_0e),
+            "elem_hist": _mv(elem_hist),
+            "has_mace": _mv(has_mace),
+            "aim_0e": _mv(aim_0e),
+            "aim_scalars": _mv(aim_scalars),
+            "has_aim": _mv(has_aim),
+            "unimol_0e": _mv(unimol_0e),
+            "has_unimol": _mv(has_unimol),
+        }
+
+    def ensure_fp2d(self, cache_dir: Optional[Path], *, arm: str = "quantum_vision") -> int:
+        """Load Tier-1A `fp2d_v6_nonchiral.pt` (4,295-d) if present, else fallback to legacy `fp2d_nonchiral.pt` (2,215-d)."""
+        if arm != "quantum_vision":
+            return 0
+        if self.load_fp2d_v6(cache_dir) > 0:
+            return len(self.fp2d_v6_mol_to_idx)
+        if not self.entries:
             return 0
         from quvis_pharm.baselines import compute_2d_fingerprint
 
@@ -309,7 +776,6 @@ class FeatureCacheStore:
             smi = str(entry.get("canonical_smiles") or "").strip()
             if not smi:
                 continue
-            # Defense-in-depth: strip any stray stereo symbols before deduplicating & computing fp_2d
             if any(ch in smi for ch in ("@", "/", "\\")):
                 try:
                     from rdkit import Chem
@@ -346,12 +812,23 @@ class FeatureCacheStore:
             logger.info("Loaded %d cached strictly non-chiral 0e fp_2d descriptors for arm=%s.", populated, arm)
         return populated
 
-    def load_cache_dir(self, cache_dir: Optional[Path], benchmarks: Sequence[str], *, arm: str = "quantum_vision") -> int:
+    def load_cache_dir(
+        self,
+        cache_dir: Optional[Path],
+        benchmarks: Sequence[str],
+        *,
+        arm: str = "quantum_vision",
+        disable_pubchemdeberta: bool = False,
+    ) -> int:
         if arm == "quantum_vision":
             self.ensure_fp2d(cache_dir, arm=arm)
         if cache_dir is None or not Path(cache_dir).exists():
             return 0
         self.load_target_esm2(cache_dir)
+        self.load_assay_bio(cache_dir, disabled=disable_pubchemdeberta)
+        self.load_assay_tfidf(cache_dir)
+        self.load_pooled_quantum_caches(cache_dir, arm=arm)
+        self.load_chiral_k8(cache_dir)
         needed = _needed_encoders_for_arm(arm)
         if not needed:
             return 0
@@ -365,8 +842,27 @@ class FeatureCacheStore:
             if not _file_matches_encoder(pt_path.name, needed):
                 continue
             low = pt_path.name.lower()
-            if bm_tokens and not any(tok in low for tok in bm_tokens) and "all" not in low and "merged" not in low:
-                # Skip unrelated benchmark .pt files to avoid loading gigabytes of unused tensors into RAM
+            # When Tier-1B pooled tables are already loaded for fsmol_zeroshot, skip huge legacy per-atom
+            # fsmol_zeroshot_*.pt files to stay strictly under 5.85 GB CPU RAM!
+            if (
+                "fsmol_zeroshot" in low
+                and "stereo" not in low
+                and "support" not in low
+                and (
+                    ("mace" in low and self.pool_mace_0e is not None)
+                    or ("aimnet" in low and self.pool_aim_0e is not None)
+                    or ("unimol" in low and self.pool_unimol_0e is not None)
+                )
+            ):
+                logger.info("Skipping legacy per-atom %s (Tier-1B pooled table already loaded).", pt_path.name)
+                continue
+            if (
+                bm_tokens
+                and not any(tok in low for tok in bm_tokens)
+                and "all" not in low
+                and "merged" not in low
+                and "support_l0" not in low
+            ):
                 continue
             try:
                 blob = torch.load(pt_path, map_location="cpu", weights_only=False)
@@ -479,7 +975,63 @@ class FeatureCacheStore:
         return merged_count
 
     def get(self, mol_id: str) -> Dict[str, Any]:
-        return self.entries.get(str(mol_id), {"mol_id": str(mol_id)})
+        mid = str(mol_id)
+        base = self.entries.get(mid)
+        needs_merge = (
+            self.fp2d_v6_mat is not None
+            or self.pool_mace_0e is not None
+            or self.pool_aim_0e is not None
+            or self.pool_unimol_0e is not None
+            or mid in self.chiral_k8
+        )
+        if not needs_merge:
+            return base if base is not None else {"mol_id": mid}
+
+        out: Dict[str, Any] = dict(base) if base is not None else {"mol_id": mid}
+        csmi = str(out.get("canonical_smiles") or self._mol_smiles.get(mid) or "")
+        if "fp_2d" not in out and self.fp2d_v6_mat is not None:
+            fidx = self.lookup_fp2d_v6_idx(mid, csmi)
+            if fidx >= 0:
+                out["fp_2d"] = torch.from_numpy(np.array(self.fp2d_v6_mat[fidx], dtype=np.float16, copy=True))
+
+        cid = _extract_compound_idx_from_id(mid)
+        if "mace_0e" not in out and self.pool_mace_0e is not None and self.pool_has_mace is not None:
+            midx = self.pool_mace_mid_to_idx.get(mid)
+            if midx is None and cid is not None:
+                midx = self.pool_mace_cid_to_idx.get(cid)
+            if midx is not None and int(self.pool_has_mace[midx].item()) > 0:
+                assert self.pool_mace_0o is not None and self.pool_mace_meta_0e is not None and self.pool_elem_hist is not None
+                out["mace_0e"] = self.pool_mace_0e[midx]
+                out["mace_0o"] = self.pool_mace_0o[midx]
+                out["mace_meta_0e"] = self.pool_mace_meta_0e[midx]
+                out["elem_hist"] = self.pool_elem_hist[midx]
+                out["has_mace"] = 1.0
+
+        if "aim_0e" not in out and self.pool_aim_0e is not None and self.pool_has_aim is not None:
+            aidx = self.pool_aim_mid_to_idx.get(mid)
+            if aidx is None and cid is not None:
+                aidx = self.pool_aim_cid_to_idx.get(cid)
+            if aidx is not None and int(self.pool_has_aim[aidx].item()) > 0:
+                assert self.pool_aim_scalars is not None
+                out["aim_0e"] = self.pool_aim_0e[aidx]
+                out["aim_scalars"] = self.pool_aim_scalars[aidx]
+                out["has_aim"] = 1.0
+
+        if "unimol_0e" not in out and self.pool_unimol_0e is not None and self.pool_has_unimol is not None:
+            uidx = self.pool_uni_mid_to_idx.get(mid)
+            if uidx is None and cid is not None:
+                uidx = self.pool_uni_cid_to_idx.get(cid)
+            if uidx is not None and int(self.pool_has_unimol[uidx].item()) > 0:
+                out["unimol_0e"] = self.pool_unimol_0e[uidx]
+                out["has_unimol"] = 1.0
+
+        k8 = self.chiral_k8.get(mid)
+        if k8 is not None:
+            out["chiral_k8"] = k8
+            for k_c, v_c in k8.items():
+                if k_c not in out:
+                    out[k_c] = v_c
+        return out
 
     def infer_feature_dims(self) -> FeatureDims:
         fdims = FeatureDims(
@@ -495,29 +1047,67 @@ class FeatureCacheStore:
             has_forces=False,
             has_dipole=False,
             has_fp2d=False,
+            has_assay_bio=False,
+            has_pooled_quantum=False,
         )
+        if self.fp2d_v6_mat is not None and self.fp2d_v6_dim > 0:
+            fdims.fp2d_dim = int(self.fp2d_v6_dim)
+            fdims.has_fp2d = True
+        if self.pool_mace_0e is not None:
+            fdims.has_mace_l0 = True
+            fdims.has_mace_l1 = True
+            fdims.has_mace_final = True
+            fdims.has_pooled_quantum = True
+        if self.pool_aim_0e is not None:
+            fdims.has_aimnet = True
+            fdims.has_dipole = True
+            fdims.has_pooled_quantum = True
+        if self.pool_unimol_0e is not None and self.pool_unimol_dim > 0:
+            fdims.has_unimol = True
+            fdims.unimol_pool_dim = int(self.pool_unimol_dim)
+            fdims.unimol_atom = int(self.pool_unimol_dim // 2)
+            fdims.unimol_mol = int(self.pool_unimol_dim // 2)
+            fdims.has_pooled_quantum = True
+
+        # Infer actual per-atom dims independently of Tier-1B pooled flags so Tier-2 chiral tensors match!
+        seen_atom_unimol = False
+        seen_atom_unimol_mol = False
+        seen_atom_mace_l0 = False
+        seen_atom_mace_l1 = False
+        seen_atom_mace_l2 = False
+        seen_atom_mace_final = False
+        seen_atom_aim = False
+
         for e in self.entries.values():
             if isinstance(e.get("fp_2d"), torch.Tensor) and e["fp_2d"].numel() > 0 and not fdims.has_fp2d:
                 fdims.fp2d_dim = int(e["fp_2d"].numel())
                 fdims.has_fp2d = True
-            if isinstance(e.get("unimol_atom"), torch.Tensor) and not fdims.has_unimol:
+            if isinstance(e.get("unimol_atom"), torch.Tensor) and not seen_atom_unimol:
                 fdims.unimol_atom = int(e["unimol_atom"].shape[-1])
+                if fdims.unimol_pool_dim <= 0:
+                    fdims.unimol_pool_dim = int(fdims.unimol_atom * 2)
                 fdims.has_unimol = True
-            if isinstance(e.get("unimol_mol"), torch.Tensor):
+                seen_atom_unimol = True
+            if isinstance(e.get("unimol_mol"), torch.Tensor) and not seen_atom_unimol_mol:
                 fdims.unimol_mol = int(e["unimol_mol"].shape[-1])
                 fdims.has_unimol = True
-            if isinstance(e.get("mace_l0"), torch.Tensor) and not fdims.has_mace_l0:
+                seen_atom_unimol_mol = True
+            if isinstance(e.get("mace_l0"), torch.Tensor) and not seen_atom_mace_l0:
                 fdims.mace_l0 = int(e["mace_l0"].shape[-1])
                 fdims.has_mace_l0 = True
-            if isinstance(e.get("mace_l1"), torch.Tensor) and not fdims.has_mace_l1:
+                seen_atom_mace_l0 = True
+            if isinstance(e.get("mace_l1"), torch.Tensor) and not seen_atom_mace_l1:
                 fdims.mace_l1 = int(e["mace_l1"].shape[1])
                 fdims.has_mace_l1 = True
-            if isinstance(e.get("mace_l2"), torch.Tensor) and not fdims.has_mace_l2:
+                seen_atom_mace_l1 = True
+            if isinstance(e.get("mace_l2"), torch.Tensor) and not seen_atom_mace_l2:
                 fdims.mace_l2 = int(e["mace_l2"].shape[1])
                 fdims.has_mace_l2 = True
-            if isinstance(e.get("mace_l0_final"), torch.Tensor) and not fdims.has_mace_final:
+                seen_atom_mace_l2 = True
+            if isinstance(e.get("mace_l0_final"), torch.Tensor) and not seen_atom_mace_final:
                 fdims.mace_l0_final = int(e["mace_l0_final"].shape[-1])
                 fdims.has_mace_final = True
+                seen_atom_mace_final = True
             if isinstance(e.get("rho_l0"), torch.Tensor) and not fdims.has_rho_l0:
                 fdims.rho_l0 = int(e["rho_l0"].shape[-1])
                 fdims.has_rho_l0 = True
@@ -527,9 +1117,10 @@ class FeatureCacheStore:
             if isinstance(e.get("rho_l2"), torch.Tensor) and not fdims.has_rho_l2:
                 fdims.rho_l2 = int(e["rho_l2"].shape[1])
                 fdims.has_rho_l2 = True
-            if isinstance(e.get("aim"), torch.Tensor) and not fdims.has_aimnet:
+            if isinstance(e.get("aim"), torch.Tensor) and not seen_atom_aim:
                 fdims.aimnet_aim = int(e["aim"].shape[-1])
                 fdims.has_aimnet = True
+                seen_atom_aim = True
             if isinstance(e.get("dipole"), torch.Tensor):
                 fdims.has_dipole = True
             if isinstance(e.get("mace_forces_norm"), torch.Tensor):
@@ -537,7 +1128,10 @@ class FeatureCacheStore:
         if self.target_esm2 and self.target_esm2_dim > 0:
             fdims.target_esm2_dim = int(self.target_esm2_dim)
             fdims.has_target_esm2 = True
-        fdims.assay_bow_dim = 2048
+        if self.assay_bio and self.assay_bio_dim > 0:
+            fdims.assay_bio_dim = int(self.assay_bio_dim)
+            fdims.has_assay_bio = True
+        fdims.assay_bow_dim = int(self.assay_bow_dim)
         fdims.has_assay_bow = True
         return fdims
 
@@ -560,7 +1154,17 @@ def load_task_records(data_dir: Path, benchmarks: Sequence[str], split: str) -> 
                         if not line:
                             continue
                         rec = json.loads(line)
-                        rec["benchmark"] = canonical_benchmark(rec.get("benchmark", raw_bm))
+                        rec["benchmark"] = sys.intern(canonical_benchmark(rec.get("benchmark", raw_bm)))
+                        if isinstance(rec.get("assay_text"), str):
+                            rec["assay_text"] = sys.intern(rec["assay_text"])
+                        if isinstance(rec.get("group_id"), str):
+                            rec["group_id"] = sys.intern(rec["group_id"])
+                        meta = rec.get("metadata")
+                        if isinstance(meta, dict):
+                            for mk in ("assay_chembl_id", "target_chembl_id"):
+                                mv = meta.get(mk)
+                                if isinstance(mv, str):
+                                    meta[mk] = sys.intern(mv)
                         records.append(rec)
                 break
     return records
@@ -734,13 +1338,15 @@ class QuantumMolDataset(Dataset):
             y_reg = float("nan")
 
         assay_chembl_id = str(meta.get("assay_chembl_id") or "")
+        bow_dim = int(self.cache.assay_bow_dim)
         if assay_txt:
             bow_t = self._bow_cache.get(assay_txt)
             if bow_t is None:
-                bow_t = torch.from_numpy(compute_hashed_assay_bow(assay_txt, dim=2048))
+                bow_t = self.cache.compute_assay_bow(assay_txt)
                 self._bow_cache[assay_txt] = bow_t
         else:
-            bow_t = torch.zeros((2048,), dtype=torch.float32)
+            bow_t = torch.zeros((bow_dim,), dtype=torch.float32)
+        assay_bio = self.cache.get_assay_bio(assay_txt, orig_assay_txt)
         return {
             "task_id": str(rec.get("task_id", f"idx_{idx}")),
             "benchmark": bm,
@@ -750,6 +1356,8 @@ class QuantumMolDataset(Dataset):
             "smiles": non_iso,
             "assay_text": assay_txt,
             "assay_bow": bow_t,
+            "assay_bio": assay_bio,
+            "has_assay_bio": assay_bio is not None,
             "question_text": q_raw,
             "assay_chembl_id": assay_chembl_id,
             "target_chembl_id": target_chembl_id,
@@ -764,6 +1372,7 @@ class QuantumMolDataset(Dataset):
             "pair_id": str(meta.get("pair_id") or ""),
             "subset": str(meta.get("subset") or meta.get("stereo_relation") or ""),
             "is_cliff": bool(meta.get("is_cliff", False)),
+            "src_id": int(meta.get("src_id", -1)),
             "stereo_group_key": str(meta.get("stereo_group_key") or ""),
             "y_cls": y_cls,
             "y_reg": y_reg,
@@ -824,6 +1433,24 @@ class QuantumBatchCollator:
                     target_esm2_t[b] = tv
                     has_esm2_t[b] = True
 
+        # Stack optional PubChemDeBERTa bioassay embeddings
+        bio_dim = 0
+        for it in items:
+            bv = it.get("assay_bio")
+            if isinstance(bv, torch.Tensor) and bv.numel() > 0:
+                bio_dim = int(bv.shape[0])
+                break
+        assay_bio_t: Optional[torch.Tensor] = None
+        has_bio_t: Optional[torch.Tensor] = None
+        if bio_dim > 0:
+            assay_bio_t = torch.zeros((B, bio_dim), dtype=torch.float32)
+            has_bio_t = torch.zeros((B,), dtype=torch.bool)
+            for b, it in enumerate(items):
+                bv = it.get("assay_bio")
+                if isinstance(bv, torch.Tensor) and bv.numel() == bio_dim:
+                    assay_bio_t[b] = bv
+                    has_bio_t[b] = True
+
         assay_bow_t: Optional[torch.Tensor] = (
             torch.stack([it["assay_bow"] for it in items], dim=0)
             if items and isinstance(items[0].get("assay_bow"), torch.Tensor)
@@ -839,6 +1466,8 @@ class QuantumBatchCollator:
             "smiles": [it["smiles"] for it in items],
             "assay_texts": [it["assay_text"] for it in items],
             "assay_bow": assay_bow_t,
+            "assay_bio": assay_bio_t,
+            "has_assay_bio": has_bio_t,
             "assay_chembl_ids": [it["assay_chembl_id"] for it in items],
             "target_chembl_ids": [it.get("target_chembl_id", "") for it in items],
             "target_esm2": target_esm2_t,
@@ -851,6 +1480,7 @@ class QuantumBatchCollator:
             "pair_ids": [it["pair_id"] for it in items],
             "subsets": [it["subset"] for it in items],
             "is_cliffs": [it["is_cliff"] for it in items],
+            "src_ids": [it.get("src_id", -1) for it in items],
             "stereo_group_keys": [it["stereo_group_key"] for it in items],
             "targets": {
                 "y_cls": y_cls,
@@ -1287,6 +1917,10 @@ def _make_assay_shuffle_batch(batch: Dict[str, Any], generator: Optional[torch.G
         out["has_target_esm2"] = batch["has_target_esm2"][perm_t]
     if batch.get("assay_bow") is not None:
         out["assay_bow"] = batch["assay_bow"][perm_t]
+    if batch.get("assay_bio") is not None:
+        out["assay_bio"] = batch["assay_bio"][perm_t]
+    if batch.get("has_assay_bio") is not None:
+        out["has_assay_bio"] = batch["has_assay_bio"][perm_t]
     if batch.get("support_mols") is not None:
         out["support_mols"] = [batch["support_mols"][j] for j in perm]
     if batch.get("support_labels") is not None:
@@ -1701,16 +2335,27 @@ def evaluate_validation_score(
         recs_k = by_bm_recs[bm_k]
         if max_val_per_benchmark > 0 and len(recs_k) > max_val_per_benchmark:
             if bm_k == "fsmol_zeroshot":
+                # v6.2: Per-assay balanced cap (<=64 mols/assay) so ALL 40/40 official val assays
+                # are scored cleanly on every periodic check (fixes greedy 12-assay truncation!).
                 by_a: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
                 for r in recs_k:
                     aid = str((r.get("metadata") or {}).get("assay_chembl_id") or "")
                     by_a[aid].append(r)
+                per_assay_cap = max(8, min(64, max(max_val_per_benchmark, 2560) // max(len(by_a), 1)))
                 picked: List[Dict[str, Any]] = []
                 for aid in sorted(by_a.keys()):
-                    if len(picked) + len(by_a[aid]) <= max_val_per_benchmark or not picked:
-                        picked.extend(by_a[aid])
-                    if len(picked) >= max_val_per_benchmark:
-                        break
+                    arows = by_a[aid]
+                    if len(arows) <= per_assay_cap:
+                        picked.extend(arows)
+                    else:
+                        pos_r = [x for x in arows if int(x.get("target_value", 0)) == 1]
+                        neg_r = [x for x in arows if int(x.get("target_value", 0)) != 1]
+                        n_pos = max(1, min(len(pos_r), int(round(per_assay_cap * len(pos_r) / len(arows)))))
+                        n_neg = max(1, min(len(neg_r), per_assay_cap - n_pos))
+                        sp = max(1, len(pos_r) // max(n_pos, 1))
+                        sn = max(1, len(neg_r) // max(n_neg, 1))
+                        picked.extend(pos_r[::sp][:n_pos])
+                        picked.extend(neg_r[::sn][:n_neg])
                 selected_recs.extend(picked)
             else:
                 step_s = max(1, len(recs_k) // max_val_per_benchmark)
@@ -2033,8 +2678,17 @@ def train_main(args: argparse.Namespace) -> Path:
     scaler = torch.amp.GradScaler("cuda", enabled=True) if (use_scaler and device.type == "cuda") else None
 
     cache = FeatureCacheStore()
-    cache.load_molecules_jsonl(Path(args.data_dir), benchmarks)
-    cache.load_cache_dir(Path(args.cache_dir) if args.cache_dir else None, benchmarks, arm=args.arm)
+    cdir_p = Path(args.cache_dir) if args.cache_dir else None
+    has_pooled_on_disk = bool(cdir_p is not None and cdir_p.exists() and any(cdir_p.rglob("*_pooled*.pt")))
+    cache.load_molecules_jsonl(
+        Path(args.data_dir), benchmarks, skip_fsmol_coords_if_indexed=has_pooled_on_disk
+    )
+    cache.load_cache_dir(
+        cdir_p,
+        benchmarks,
+        arm=args.arm,
+        disable_pubchemdeberta=bool(getattr(args, "no_pubchemdeberta", False)),
+    )
     fdims = cache.infer_feature_dims()
 
     train_records = load_task_records(Path(args.data_dir), benchmarks, split="train")
@@ -2042,6 +2696,7 @@ def train_main(args: argparse.Namespace) -> Path:
     if not train_records:
         raise RuntimeError(f"No training records found under {args.data_dir} for benchmarks={benchmarks}")
 
+    head_v = int(getattr(args, "head_version", 6))
     cfg = ModelConfig(
         mode=mode,
         arm=args.arm,
@@ -2052,6 +2707,7 @@ def train_main(args: argparse.Namespace) -> Path:
         use_pareto_fusion=not bool(args.no_pareto_fusion),
         use_extensive_stream=not bool(args.no_extensive_stream),
         use_uncertainty_weighting=bool(args.use_uncertainty_weighting),
+        head_version=head_v,
         feature_dims=fdims,
     )
     model = QuantumVisionLLM(cfg).to(device)
@@ -2114,6 +2770,7 @@ def train_main(args: argparse.Namespace) -> Path:
             "chiral_frame_proj.", "chiral_frame_pair", "ext_level_projs.", "ext_token_bias",
             "slot_a_embed", "slot_b_embed", "aux_proj_l0_odd.", "aux_proj_l1.", "aux_proj_l2.",
             "eta_ax", "eta_odd_pair",
+            "pool_mv_", "pool_level_projs.", "dual_to_level_", "chiral_kv_",
         )
         s1_trained = s1_ckpt.get("trained_keys")
         if not stage1_warm_keys:
@@ -2126,14 +2783,19 @@ def train_main(args: argparse.Namespace) -> Path:
         stage1_warm_active = bool(stage1_warm_keys)
         # Zero LLM residual gates so Step 0 of Stage 2 matches Stage 1 bit-for-bit!
         # Keep chidek_llm_res_gate frozen at 0.0 (no assay text -> pure 0o optical rotation!).
+        # In v6.2 (head_version >= 6), also freeze cliff_llm_res_gate at 0.0 to prevent Stage-2
+        # regression on unseen stereo-cliff assays!
         with torch.no_grad():
-            if hasattr(model.heads, "fsmol_llm_res_gate"):
-                model.heads.fsmol_llm_res_gate.fill_(0.0)
-            if hasattr(model.heads, "cliff_llm_res_gate"):
-                model.heads.cliff_llm_res_gate.fill_(0.0)
-            if hasattr(model.heads, "chidek_llm_res_gate"):
-                model.heads.chidek_llm_res_gate.fill_(0.0)
-                model.heads.chidek_llm_res_gate.requires_grad_(False)
+            if model.packer.has_chem:
+                if hasattr(model.heads, "fsmol_llm_res_gate"):
+                    model.heads.fsmol_llm_res_gate.fill_(0.0)
+                if hasattr(model.heads, "cliff_llm_res_gate"):
+                    model.heads.cliff_llm_res_gate.fill_(0.0)
+                    if cfg.head_version >= 6:
+                        model.heads.cliff_llm_res_gate.requires_grad_(False)
+                if hasattr(model.heads, "chidek_llm_res_gate"):
+                    model.heads.chidek_llm_res_gate.fill_(0.0)
+                    model.heads.chidek_llm_res_gate.requires_grad_(False)
         s1_d = s1_ckpt.get("d_hidden")
         if s1_d is not None and int(s1_d) != int(model.d_hidden):
             logger.warning(
@@ -2173,25 +2835,20 @@ def train_main(args: argparse.Namespace) -> Path:
             len(unexpected),
         )
 
-    teacher_targets_map: Optional[Dict[str, Dict[str, Any]]] = None
+    teacher_targets_map: Optional[Any] = None
     distill_meta: Optional[Dict[str, Any]] = None
     if getattr(args, "distill_targets", None):
+        from quvis_pharm.distill import load_teacher_targets
+
         dt_path = Path(args.distill_targets)
-        if not dt_path.exists():
-            raise FileNotFoundError(f"Distillation target cache not found: {dt_path}")
-        dt_blob = torch.load(dt_path, map_location="cpu", weights_only=False)
-        if not isinstance(dt_blob, dict) or not isinstance(dt_blob.get("targets"), dict):
-            raise RuntimeError(f"Invalid teacher target cache format: {dt_path}")
-        distill_meta = dt_blob.get("meta") if isinstance(dt_blob.get("meta"), dict) else {}
-        if distill_meta.get("split") not in (None, "train"):
-            raise RuntimeError(f"Refusing non-train distillation cache (split={distill_meta.get('split')})!")
-        teacher_targets_map = dt_blob["targets"]
+        teacher_targets_map, distill_meta = load_teacher_targets(dt_path)
         logger.info(
-            "Loaded %d offline teacher distillation targets from %s (teacher=%s, w_kl=%.2f, w_repr=%.2f, T=%.1f).",
+            "Loaded %d offline teacher distillation targets from %s (teacher=%s, w_kl=%.2f, w_pair=%.2f, w_repr=%.2f, T=%.1f).",
             len(teacher_targets_map),
             dt_path,
             distill_meta.get("teacher_llm_name", "?"),
             float(args.distill_weight),
+            float(getattr(args, "distill_pair_rank_weight", 0.5)),
             float(args.distill_repr_weight),
             float(args.distill_temp),
         )
@@ -2230,9 +2887,14 @@ def train_main(args: argparse.Namespace) -> Path:
         },
     )
 
-    # If resuming a Stage-1-warm-started run without re-passing --init-from-stage1, keep chidek_llm_res_gate frozen!
-    if stage == 2 and stage1_warm_active and hasattr(model.heads, "chidek_llm_res_gate"):
+    # If resuming a Stage-1-warm-started run without re-passing --init-from-stage1, keep frozen gates frozen
+    # (ONLY when chem is enabled; `smiles_only` needs live LLM readout gates!)
+    if stage == 2 and model.packer.has_chem and stage1_warm_active and hasattr(model.heads, "chidek_llm_res_gate"):
         model.heads.chidek_llm_res_gate.requires_grad_(False)
+    if stage == 2 and model.packer.has_chem and cfg.head_version >= 6 and hasattr(model.heads, "cliff_llm_res_gate"):
+        with torch.no_grad():
+            model.heads.cliff_llm_res_gate.fill_(0.0)
+        model.heads.cliff_llm_res_gate.requires_grad_(False)
     if stage == 2 and stage1_warm_active and eff_stage1_freeze_steps is None:
         eff_stage1_freeze_steps = (
             max(0, raw_freeze_steps)
@@ -2529,24 +3191,28 @@ def train_main(args: argparse.Namespace) -> Path:
                             target_ids=fs_tids, mol_ids=fs_mids,
                         )
 
-                # Offline Teacher-to-Student Distillation (KL soft logits + 256-d cross-modal repr alignment!)
+                # Offline Teacher-to-Student Distillation (soft logit KL + within-assay pair-rank KL + optional repr align)
+                pair_rank_w = float(getattr(args, "distill_pair_rank_weight", 0.5))
                 if (
                     teacher_targets_map is not None
-                    and (float(args.distill_weight) > 0.0 or float(args.distill_repr_weight) > 0.0)
+                    and (float(args.distill_weight) > 0.0 or pair_rank_w > 0.0 or float(args.distill_repr_weight) > 0.0)
                     and loss_pass1 is not None
                 ):
                     from quvis_pharm.distill import compute_distillation_loss
 
+                    eff_dw = float(args.distill_weight)
                     d_kl, d_repr = compute_distillation_loss(
                         out["preds_by_benchmark"],
                         batch,
                         teacher_targets_map,
                         temperature=float(args.distill_temp),
+                        point_weight=(eff_dw if eff_dw > 0.0 else 0.0),
+                        pair_rank_weight=(eff_dw * pair_rank_w if eff_dw > 0.0 else pair_rank_w),
                         device=device,
                     )
                     kd_total: Optional[torch.Tensor] = None
-                    if d_kl is not None and torch.isfinite(d_kl) and float(args.distill_weight) > 0.0:
-                        kd_total = float(args.distill_weight) * d_kl
+                    if d_kl is not None and torch.isfinite(d_kl) and (eff_dw > 0.0 or pair_rank_w > 0.0):
+                        kd_total = d_kl
                     if d_repr is not None and torch.isfinite(d_repr) and float(args.distill_repr_weight) > 0.0:
                         term_r = float(args.distill_repr_weight) * d_repr
                         kd_total = term_r if kd_total is None else (kd_total + term_r)
@@ -2677,10 +3343,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lm-loss-weight", type=float, default=0.4)
     p.add_argument("--infonce-weight", type=float, default=0.50)
     p.add_argument("--infonce-queue-size", type=int, default=256)
-    p.add_argument("--distill-targets", type=str, default=None, help="Path to offline teacher_targets.pt for student distillation.")
+    p.add_argument("--distill-targets", type=str, default=None, help="Path to offline teacher_targets.pt or oof_teacher_targets_v6.pt.")
     p.add_argument("--distill-weight", type=float, default=0.50, help="Weight on temperature-scaled teacher KL + regression distillation.")
-    p.add_argument("--distill-repr-weight", type=float, default=0.25, help="Weight on 256-d cross-modal (z_assay, z_chem) distillation.")
+    p.add_argument("--distill-pair-rank-weight", type=float, default=0.50, help="Weight on within-assay pairwise ranking probability KL (O(D)-invariant OOF ensemble distillation!).")
+    p.add_argument("--distill-repr-weight", type=float, default=0.0, help="Weight on 256-d cross-modal (z_assay, z_chem) distillation (0.0 for OOF ensembles).")
     p.add_argument("--distill-temp", type=float, default=2.0, help="Temperature T for binary KL soft-logit distillation.")
+    p.add_argument("--head-version", type=int, default=6, help="Readout head version (6 = v6.2 parity-split dual encoder + 4-stream assay).")
+    p.add_argument("--no-pubchemdeberta", action="store_true", help="Ablation flag: disable PubChemDeBERTa stream (clean 3-stream assay).")
     p.add_argument("--counterfactual-weight", type=float, default=0.25)
     p.add_argument("--cf-every", type=int, default=4)
     p.add_argument("--grpo-group-size", type=int, default=4)

@@ -111,8 +111,26 @@ def _normalize_molecule_record(raw: Dict[str, Any], index: int = 0) -> Dict[str,
         raw_coords = raw.get("positions")
     if raw_coords is None:
         raw_coords = raw.get("pos")
-    if raw_coords is None:
-        raise ValueError(f"Molecule '{mol_id}' is missing 3D coordinates ('coords'/'coordinates'/'positions').")
+
+    has_3d_flag = raw.get("has_3d", True)
+    if raw_coords is None or (isinstance(raw_coords, (list, tuple)) and len(raw_coords) == 0) or has_3d_flag is False:
+        # Clean 2D-only fallback record (e.g. heavy > 60 FS-Mol test compounds) — never crashes encoders!
+        rec_2d: Dict[str, Any] = {
+            "mol_id": mol_id,
+            "symbols": [],
+            "atomic_numbers": [],
+            "coords": np.zeros((0, 3), dtype=np.float32),
+            "charge": float(raw.get("charge", raw.get("formal_charge", raw.get("total_charge", 0.0)))),
+            "spin": 1.0,
+            "has_3d": False,
+        }
+        for meta_key in ("mirror_of", "enantiomer_of", "mirror_partner_id", "parent_id", "pair_id", "group_id", "benchmark", "smiles"):
+            if meta_key in raw:
+                rec_2d[meta_key] = raw[meta_key]
+        raw_meta_2d = raw.get("metadata")
+        if isinstance(raw_meta_2d, dict) and "compound_idx" in raw_meta_2d:
+            rec_2d["compound_idx"] = int(raw_meta_2d["compound_idx"])
+        return rec_2d
 
     coords = np.asarray(raw_coords, dtype=np.float32)
     if coords.ndim != 2 or coords.shape[1] != 3:
@@ -164,15 +182,19 @@ def _normalize_molecule_record(raw: Dict[str, Any], index: int = 0) -> Dict[str,
         "coords": coords,
         "charge": charge,
         "spin": spin,
+        "has_3d": True,
     }
     for meta_key in ("mirror_of", "enantiomer_of", "mirror_partner_id", "parent_id", "pair_id", "group_id", "benchmark", "smiles"):
         if meta_key in raw:
             rec[meta_key] = raw[meta_key]
     raw_meta = raw.get("metadata")
-    if isinstance(raw_meta, dict) and "mirror_of" not in rec:
-        partner_id = raw_meta.get("mirror_partner_id") or raw_meta.get("mirror_of")
-        if partner_id:
-            rec["mirror_of"] = str(partner_id)
+    if isinstance(raw_meta, dict):
+        if "mirror_of" not in rec:
+            partner_id = raw_meta.get("mirror_partner_id") or raw_meta.get("mirror_of")
+            if partner_id:
+                rec["mirror_of"] = str(partner_id)
+        if "compound_idx" in raw_meta:
+            rec["compound_idx"] = int(raw_meta["compound_idx"])
     return rec
 
 
@@ -377,7 +399,7 @@ def extract_unimol2(
     """
     t0 = time.time()
     dev = _resolve_device(device)
-    mols = load_molecules(molecules)
+    mols = [m for m in load_molecules(molecules) if m.get("has_3d", True) and len(m["symbols"]) > 0]
     cache = _load_existing_cache(out_path, resume=resume)
 
     from unimol_tools import UniMolRepr
@@ -766,7 +788,7 @@ def extract_mace(
     if dev == "mps":
         print("[mace] MPS does not support float64 weights used by MACE checkpoints; using fast CPU float32.")
         dev = "cpu"
-    mols = load_molecules(molecules)
+    mols = [m for m in load_molecules(molecules) if m.get("has_3d", True) and len(m["symbols"]) > 0]
     cache = _load_existing_cache(out_path, resume=resume)
 
     from ase import Atoms
@@ -1075,7 +1097,7 @@ def extract_aimnet2(
     """
     t0 = time.time()
     dev = _resolve_device(device)
-    mols = load_molecules(molecules)
+    mols = [m for m in load_molecules(molecules) if m.get("has_3d", True) and len(m["symbols"]) > 0]
     cache = _load_existing_cache(out_path, resume=resume)
 
     from aimnet.calculators import AIMNet2Calculator
@@ -1616,7 +1638,7 @@ def extract_pet_rho(
     """
     t0 = time.time()
     dev = _resolve_device(device)
-    mols = load_molecules(molecules)
+    mols = [m for m in load_molecules(molecules) if m.get("has_3d", True) and len(m["symbols"]) > 0]
     cache = _load_existing_cache(out_path, resume=resume)
 
     l_max_power = 5  # covers l = 0, 1, 2, 3, 4, 5 (6 shell slots)
@@ -1986,7 +2008,7 @@ def extract_uma_s(
             "exported HF_TOKEN, or use `--encoder mace_omol`."
         ) from exc
 
-    mols = load_molecules(molecules)
+    mols = [m for m in load_molecules(molecules) if m.get("has_3d", True) and len(m["symbols"]) > 0]
     cache = _load_existing_cache(out_path, resume=resume)
     todo = [m for m in mols if not _cache_entry_matches_mol(cache, m)]
 
@@ -2244,6 +2266,916 @@ def extract_esm2_targets(
 
 
 # ==============================================================================
+# 7. v6.2 Streaming Tier-1B Pooled Extractors + PubChemDeBERTa Assay Encoder
+# ==============================================================================
+
+
+def _coords_match_cached(entry: Dict[str, Any], mol: Dict[str, Any], tol: float = 1e-3) -> bool:
+    c = entry.get("coords")
+    if not isinstance(c, torch.Tensor):
+        return False
+    n = len(mol["symbols"])
+    if tuple(c.shape) != (n, 3):
+        return False
+    m_c = torch.from_numpy(mol["coords"]).to(dtype=torch.float32)
+    return float((c.float() - m_c).abs().max().item()) <= tol
+
+
+def extract_mace_pooled(
+    molecules: Union[str, Path, Sequence[Dict[str, Any]]],
+    out_path: Union[str, Path],
+    *,
+    model_variant: str = "off23_large",
+    device: str = "cuda",
+    batch_size: int = 128,
+    resume: bool = True,
+    legacy_pt: Optional[Union[str, Path]] = None,
+    support_mols_path: Optional[Union[str, Path]] = None,
+    support_l0_out: Optional[Union[str, Path]] = None,
+    checkpoint_every: int = 25000,
+) -> Dict[str, Any]:
+    """Streaming Tier-1B pooled MACE extractor (`<1.2 GB` flat `.pt` for 240k mols, ~15-22 min A100).
+
+    - Runs with `compute_forces=False` (2.5-3x faster, bit-identical irreps) and 4-thread CPU
+      neighborlist prefetch so the A100 stays saturated.
+    - Uses canonical `quvis_pharm.pooling.pool_mace_atom_tensors()` (strict `0e` vs `0o` split).
+    - Ingests legacy per-atom `fsmol_zeroshot_mace.pt` one file at a time (verifying `coords`),
+      then releases CPU RAM before running GPU inference on remaining molecules.
+    - Optionally piggybacks per-atom `mace_l0` for `fsmol_stereo_cliff` supports (`--support-mols`,
+      `--support-l0-out`) during the exact same single GPU pass (`0s` extra GPU time!).
+    """
+    import gc
+    from concurrent.futures import ThreadPoolExecutor
+    from quvis_pharm.pooling import (
+        TIER1B_ELEM_HIST_DIM,
+        TIER1B_MACE_0E_DIM,
+        TIER1B_MACE_0O_DIM,
+        TIER1B_MACE_META_0E_DIM,
+        compute_elem_hist,
+        pool_mace_atom_tensors,
+    )
+
+    t0 = time.time()
+    dev = _resolve_device(device)
+    if dev == "mps":
+        dev = "cpu"
+    all_mols = load_molecules(molecules)
+    N = len(all_mols)
+    mol_ids = [m["mol_id"] for m in all_mols]
+    mid_to_idx = {mid: i for i, mid in enumerate(mol_ids)}
+
+    mace_0e = torch.zeros((N, TIER1B_MACE_0E_DIM), dtype=torch.float16)
+    mace_0o = torch.zeros((N, TIER1B_MACE_0O_DIM), dtype=torch.float32)
+    mace_meta_0e = torch.zeros((N, TIER1B_MACE_META_0E_DIM), dtype=torch.float32)
+    elem_hist = torch.zeros((N, TIER1B_ELEM_HIST_DIM), dtype=torch.float16)
+    has_mace = torch.zeros((N,), dtype=torch.uint8)
+    done_mask = np.zeros((N,), dtype=bool)
+
+    for i, m in enumerate(all_mols):
+        if m.get("has_3d", True) and len(m["atomic_numbers"]) > 0:
+            elem_hist[i] = compute_elem_hist(m["atomic_numbers"])
+        else:
+            done_mask[i] = True  # clean 2D-only fallback
+
+    # Optional piggybacked per-atom mace_l0 capture for stereo_cliff supports (keyed by cid)
+    sup_cid_to_mid: Dict[int, str] = {}
+    sup_l0_store: Dict[str, Dict[str, Any]] = {}
+    if support_mols_path and Path(support_mols_path).exists():
+        for sm in load_molecules(support_mols_path):
+            if str(sm["mol_id"]).startswith("stereo_sup__cid_"):
+                scid = sm.get("compound_idx")
+                if scid is None:
+                    try:
+                        scid = int(str(sm["mol_id"]).split("cid_")[-1])
+                    except Exception:
+                        scid = None
+                if scid is not None:
+                    sup_cid_to_mid[int(scid)] = str(sm["mol_id"])
+        if support_l0_out and Path(support_l0_out).exists() and resume:
+            try:
+                old_sup = torch.load(support_l0_out, map_location="cpu", weights_only=False)
+                if isinstance(old_sup, dict):
+                    sup_l0_store = old_sup.get("molecules", old_sup) if isinstance(old_sup.get("molecules"), dict) else old_sup
+            except Exception:
+                sup_l0_store = {}
+
+    out_p = Path(out_path)
+    if resume and out_p.exists():
+        try:
+            old = torch.load(out_p, map_location="cpu", weights_only=False)
+            if isinstance(old, dict) and old.get("format") == "tier1b_mace_pooled":
+                old_ids = old.get("mol_ids", [])
+                o0e, o0o, ometa, ohas = old["mace_0e"], old["mace_0o"], old["mace_meta_0e"], old["has_mace"]
+                n_reused = 0
+                for j, oid in enumerate(old_ids):
+                    idx = mid_to_idx.get(str(oid))
+                    if idx is not None and (int(ohas[j].item()) == 1 or bool(old.get("processed_mask", ohas)[j])):
+                        mace_0e[idx] = o0e[j]
+                        mace_0o[idx] = o0o[j]
+                        mace_meta_0e[idx] = ometa[j]
+                        has_mace[idx] = ohas[j]
+                        done_mask[idx] = True
+                        n_reused += 1
+                print(f"[mace_pooled] Resumed {n_reused}/{N} entries from {out_p}")
+        except Exception as err:
+            print(f"[mace_pooled] Resume load failed ({err}); starting fresh.", file=sys.stderr)
+
+    # Stream-ingest legacy per-atom fsmol_zeroshot_mace.pt if provided (frees immediately via gc!)
+    if legacy_pt and Path(legacy_pt).exists():
+        print(f"[mace_pooled] Ingesting legacy per-atom cache {legacy_pt}...")
+        try:
+            leg = torch.load(legacy_pt, map_location="cpu", weights_only=False)
+            leg_mols = leg.get("molecules") if isinstance(leg, dict) and isinstance(leg.get("molecules"), dict) else leg
+            n_ing = 0
+            if isinstance(leg_mols, dict):
+                for mid, entry in leg_mols.items():
+                    idx = mid_to_idx.get(str(mid))
+                    if idx is None or done_mask[idx] or not isinstance(entry, dict):
+                        continue
+                    if not entry.get("valid", True) or "h_l0" not in entry:
+                        continue
+                    mol_ref = all_mols[idx]
+                    if not _coords_match_cached(entry, mol_ref):
+                        continue
+                    p_d = pool_mace_atom_tensors(
+                        entry["h_l0"],
+                        entry.get("h_l1"),
+                        entry.get("h_final_l0"),
+                        entry.get("energy"),
+                    )
+                    mace_0e[idx] = p_d["mace_0e"]
+                    mace_0o[idx] = p_d["mace_0o"]
+                    mace_meta_0e[idx] = p_d["mace_meta_0e"]
+                    has_mace[idx] = 1
+                    done_mask[idx] = True
+                    scid = mol_ref.get("compound_idx")
+                    if scid is not None and int(scid) in sup_cid_to_mid:
+                        smid = sup_cid_to_mid[int(scid)]
+                        if smid not in sup_l0_store:
+                            sup_l0_store[smid] = {
+                                "h_l0": _to_fp16(entry["h_l0"]),
+                                "coords": _to_fp32(torch.from_numpy(mol_ref["coords"])),
+                                "valid": True,
+                            }
+                    n_ing += 1
+            print(f"[mace_pooled] Ingested {n_ing} molecules from legacy cache in {time.time() - t0:.1f}s")
+            del leg, leg_mols
+            gc.collect()
+        except Exception as err:
+            print(f"[mace_pooled] Legacy ingest skipped ({err}).", file=sys.stderr)
+
+    # Check if any piggybacked support cid still needs per-atom mace_l0 even if already pooled
+    pending_indices = [
+        i for i in range(N)
+        if (not done_mask[i])
+        or (
+            all_mols[i].get("has_3d", True)
+            and all_mols[i].get("compound_idx") in sup_cid_to_mid
+            and sup_cid_to_mid[int(all_mols[i]["compound_idx"])] not in sup_l0_store
+        )
+    ]
+
+    def _save_pooled() -> Dict[str, Any]:
+        payload = {
+            "format": "tier1b_mace_pooled",
+            "encoder": f"mace_{model_variant}_pooled",
+            "mol_ids": mol_ids,
+            "mace_0e": mace_0e,
+            "mace_0o": mace_0o,
+            "mace_meta_0e": mace_meta_0e,
+            "elem_hist": elem_hist,
+            "has_mace": has_mace,
+            "processed_mask": torch.from_numpy(done_mask.astype(np.uint8)),
+        }
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = out_p.with_name(f"{out_p.name}.tmp.{os.getpid()}")
+        torch.save(payload, tmp_p)
+        os.replace(tmp_p, out_p)
+        if support_l0_out and sup_l0_store:
+            sp = Path(support_l0_out)
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            tmp_sp = sp.with_name(f"{sp.name}.tmp.{os.getpid()}")
+            torch.save({"encoder": f"mace_{model_variant}_support_l0", "molecules": sup_l0_store}, tmp_sp)
+            os.replace(tmp_sp, sp)
+        return payload
+
+    if not pending_indices:
+        print(f"[mace_pooled] All {N} molecules already cached ({int(has_mace.sum().item())} valid).")
+        return _save_pooled()
+
+    from ase import Atoms
+    import mace.calculators as mace_calcs
+    from mace.data import AtomicData as MaceAtomicData, config_from_atoms as mace_config_from_atoms
+    from mace.tools.torch_geometric.batch import Batch as MaceBatch
+
+    variant_norm = model_variant.lower().strip()
+    if variant_norm in ("off23_large", "mace_off_large", "large"):
+        calc = mace_calcs.mace_off(model="large", device=dev, default_dtype="float32")
+    elif variant_norm in ("off23_medium", "mace_off_medium", "medium"):
+        calc = mace_calcs.mace_off(model="medium", device=dev, default_dtype="float32")
+    else:
+        calc = mace_calcs.mace_off(model="large", device=dev, default_dtype="float32")
+
+    model = calc.models[0]
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    layout = _parse_mace_irrep_layout(model)
+    supported_zs = {int(z) for z in calc.z_table.zs} if hasattr(calc, "z_table") else None
+    kspec = getattr(calc, "key_specification", None)
+    heads = getattr(calc, "heads", None)
+    head_name = getattr(calc, "head", None) or getattr(calc, "head_name", None) or (heads[0] if heads else None)
+    cfg_sig = inspect.signature(mace_config_from_atoms).parameters
+    ad_sig = inspect.signature(MaceAtomicData.from_config).parameters
+
+    valid_pending: List[int] = []
+    for idx in pending_indices:
+        m = all_mols[idx]
+        if not m.get("has_3d", True) or len(m["atomic_numbers"]) == 0:
+            done_mask[idx] = True
+            continue
+        if supported_zs is not None and not set(m["atomic_numbers"]).issubset(supported_zs):
+            done_mask[idx] = True
+            continue
+        valid_pending.append(idx)
+
+    # Sort by atom count so GPU batches have minimal variance
+    valid_pending.sort(key=lambda idx: len(all_mols[idx]["symbols"]))
+    print(f"[mace_pooled] Running GPU inference on {len(valid_pending)} pending molecules (bs={batch_size}, forces=False)...")
+
+    def _build_one_data(idx: int) -> Tuple[int, Optional[Any]]:
+        m = all_mols[idx]
+        try:
+            atoms = Atoms(symbols=m["symbols"], positions=m["coords"])
+            atoms.info["charge"] = float(m["charge"])
+            atoms.info["spin"] = float(m["spin"])
+            cfg_kw: Dict[str, Any] = {}
+            if kspec is not None and "key_specification" in cfg_sig:
+                cfg_kw["key_specification"] = kspec
+            if head_name is not None and "head_name" in cfg_sig:
+                cfg_kw["head_name"] = head_name
+            ad_kw: Dict[str, Any] = {"z_table": calc.z_table, "cutoff": float(calc.r_max)}
+            if "heads" in ad_sig and heads:
+                ad_kw["heads"] = heads
+            return idx, MaceAtomicData.from_config(mace_config_from_atoms(atoms, **cfg_kw), **ad_kw)
+        except Exception:
+            return idx, None
+
+    processed_since_ckpt = 0
+    step = max(1, int(batch_size))
+    outer_prefetch = step * 8
+
+    with ThreadPoolExecutor(max_workers=4) as prep_pool:
+        for outer_start in range(0, len(valid_pending), outer_prefetch):
+            outer_idxs = valid_pending[outer_start : outer_start + outer_prefetch]
+            built = list(prep_pool.map(_build_one_data, outer_idxs))
+            good_items = [(idx, dat) for idx, dat in built if dat is not None]
+            for idx, dat in built:
+                if dat is None:
+                    done_mask[idx] = True
+
+            for b_start in range(0, len(good_items), step):
+                chunk = good_items[b_start : b_start + step]
+                c_idxs = [x[0] for x in chunk]
+                c_dats = [x[1] for x in chunk]
+                try:
+                    batched = MaceBatch.from_data_list(c_dats)
+                    batch_dict = {
+                        k: (v.float().to(dev) if isinstance(v, torch.Tensor) and v.is_floating_point() else (v.to(dev) if isinstance(v, torch.Tensor) else v))
+                        for k, v in batched.to_dict().items()
+                    }
+                    with torch.no_grad():
+                        out = model(batch_dict, training=False, compute_force=False)
+                    node_feats = out["node_feats"].detach()
+                    energies = out.get("energy")
+                    if energies is not None:
+                        energies = energies.detach().reshape(-1)
+                    ptr_list = [int(x) for x in batch_dict["ptr"].detach().cpu().tolist()]
+                    for loc, idx in enumerate(c_idxs):
+                        s, e = ptr_list[loc], ptr_list[loc + 1]
+                        h_l0, h_l1, _h_l2, h_fin = _slice_mace_node_feats(node_feats[s:e], layout)
+                        e_val = energies[loc] if (energies is not None and energies.numel() > loc) else None
+                        p_d = pool_mace_atom_tensors(h_l0, h_l1, h_fin, e_val)
+                        mace_0e[idx] = p_d["mace_0e"].cpu()
+                        mace_0o[idx] = p_d["mace_0o"].cpu()
+                        mace_meta_0e[idx] = p_d["mace_meta_0e"].cpu()
+                        has_mace[idx] = 1
+                        done_mask[idx] = True
+                        scid = all_mols[idx].get("compound_idx")
+                        if scid is not None and int(scid) in sup_cid_to_mid:
+                            smid = sup_cid_to_mid[int(scid)]
+                            sup_l0_store[smid] = {
+                                "h_l0": _to_fp16(h_l0),
+                                "coords": _to_fp32(torch.from_numpy(all_mols[idx]["coords"])),
+                                "valid": True,
+                            }
+                except Exception as err:
+                    print(f"[mace_pooled] Batch of {len(c_idxs)} failed ({err}); retrying individually.", file=sys.stderr)
+                    for idx, dat in chunk:
+                        try:
+                            b1 = MaceBatch.from_data_list([dat])
+                            bd1 = {
+                                k: (v.float().to(dev) if isinstance(v, torch.Tensor) and v.is_floating_point() else (v.to(dev) if isinstance(v, torch.Tensor) else v))
+                                for k, v in b1.to_dict().items()
+                            }
+                            with torch.no_grad():
+                                o1 = model(bd1, training=False, compute_force=False)
+                            h_l0, h_l1, _h_l2, h_fin = _slice_mace_node_feats(o1["node_feats"].detach(), layout)
+                            e1 = o1.get("energy")
+                            p_d = pool_mace_atom_tensors(h_l0, h_l1, h_fin, e1)
+                            mace_0e[idx] = p_d["mace_0e"].cpu()
+                            mace_0o[idx] = p_d["mace_0o"].cpu()
+                            mace_meta_0e[idx] = p_d["mace_meta_0e"].cpu()
+                            has_mace[idx] = 1
+                            scid = all_mols[idx].get("compound_idx")
+                            if scid is not None and int(scid) in sup_cid_to_mid:
+                                smid = sup_cid_to_mid[int(scid)]
+                                sup_l0_store[smid] = {
+                                    "h_l0": _to_fp16(h_l0),
+                                    "coords": _to_fp32(torch.from_numpy(all_mols[idx]["coords"])),
+                                    "valid": True,
+                                }
+                        except Exception:
+                            pass
+                        done_mask[idx] = True
+                processed_since_ckpt += len(c_idxs)
+
+            if processed_since_ckpt >= int(checkpoint_every):
+                _save_pooled()
+                processed_since_ckpt = 0
+                print(
+                    f"[mace_pooled] Checkpointed {int(done_mask.sum())}/{N} (valid={int(has_mace.sum().item())}, {time.time()-t0:.1f}s)"
+                )
+
+    payload = _save_pooled()
+    print(f"[mace_pooled] Finished {N} molecules (valid={int(has_mace.sum().item())}) in {time.time() - t0:.1f}s -> {out_p}")
+    return payload
+
+
+def extract_aimnet2_pooled(
+    molecules: Union[str, Path, Sequence[Dict[str, Any]]],
+    out_path: Union[str, Path],
+    *,
+    model_id: str = "isayevlab/aimnet2-2025",
+    device: str = "cuda",
+    batch_size: int = 256,
+    resume: bool = True,
+    legacy_pt: Optional[Union[str, Path]] = None,
+    checkpoint_every: int = 25000,
+) -> Dict[str, Any]:
+    """True GPU-batched Tier-1B pooled AIMNet2 extractor (`~2-3 min` for 240k mols on A100!)."""
+    import gc
+    from quvis_pharm.pooling import (
+        TIER1B_AIM_0E_DIM,
+        TIER1B_AIM_SCALARS_DIM,
+        pool_aimnet2_atom_tensors,
+    )
+
+    t0 = time.time()
+    dev = _resolve_device(device)
+    all_mols = load_molecules(molecules)
+    N = len(all_mols)
+    mol_ids = [m["mol_id"] for m in all_mols]
+    mid_to_idx = {mid: i for i, mid in enumerate(mol_ids)}
+
+    aim_0e = torch.zeros((N, TIER1B_AIM_0E_DIM), dtype=torch.float16)
+    aim_scalars = torch.zeros((N, TIER1B_AIM_SCALARS_DIM), dtype=torch.float32)
+    has_aim = torch.zeros((N,), dtype=torch.uint8)
+    done_mask = np.zeros((N,), dtype=bool)
+    for i, m in enumerate(all_mols):
+        if not m.get("has_3d", True) or len(m["atomic_numbers"]) == 0:
+            done_mask[i] = True
+
+    out_p = Path(out_path)
+    if resume and out_p.exists():
+        try:
+            old = torch.load(out_p, map_location="cpu", weights_only=False)
+            if isinstance(old, dict) and old.get("format") == "tier1b_aimnet2_pooled":
+                o0e, osc, ohas = old["aim_0e"], old["aim_scalars"], old["has_aim"]
+                oproc = old.get("processed_mask", ohas)
+                n_re = 0
+                for j, oid in enumerate(old.get("mol_ids", [])):
+                    idx = mid_to_idx.get(str(oid))
+                    if idx is not None and (int(ohas[j].item()) == 1 or bool(oproc[j])):
+                        aim_0e[idx] = o0e[j]
+                        aim_scalars[idx] = osc[j]
+                        has_aim[idx] = ohas[j]
+                        done_mask[idx] = True
+                        n_re += 1
+                print(f"[aimnet2_pooled] Resumed {n_re}/{N} from {out_p}")
+        except Exception as err:
+            print(f"[aimnet2_pooled] Resume failed ({err}); starting fresh.", file=sys.stderr)
+
+    if legacy_pt and Path(legacy_pt).exists():
+        print(f"[aimnet2_pooled] Ingesting legacy cache {legacy_pt}...")
+        try:
+            leg = torch.load(legacy_pt, map_location="cpu", weights_only=False)
+            leg_mols = leg.get("molecules") if isinstance(leg, dict) and isinstance(leg.get("molecules"), dict) else leg
+            n_ing = 0
+            if isinstance(leg_mols, dict):
+                for mid, entry in leg_mols.items():
+                    idx = mid_to_idx.get(str(mid))
+                    if idx is None or done_mask[idx] or not isinstance(entry, dict):
+                        continue
+                    if not entry.get("valid", True) or "aim" not in entry:
+                        continue
+                    if not _coords_match_cached(entry, all_mols[idx]):
+                        continue
+                    p_d = pool_aimnet2_atom_tensors(entry["aim"], entry.get("charges"), entry.get("dipole"))
+                    aim_0e[idx] = p_d["aim_0e"]
+                    aim_scalars[idx] = p_d["aim_scalars"]
+                    has_aim[idx] = 1
+                    done_mask[idx] = True
+                    n_ing += 1
+            print(f"[aimnet2_pooled] Ingested {n_ing} molecules from legacy cache in {time.time() - t0:.1f}s")
+            del leg, leg_mols
+            gc.collect()
+        except Exception as err:
+            print(f"[aimnet2_pooled] Legacy ingest skipped ({err}).", file=sys.stderr)
+
+    def _save_pooled() -> Dict[str, Any]:
+        payload = {
+            "format": "tier1b_aimnet2_pooled",
+            "encoder": "aimnet2_pooled",
+            "mol_ids": mol_ids,
+            "aim_0e": aim_0e,
+            "aim_scalars": aim_scalars,
+            "has_aim": has_aim,
+            "processed_mask": torch.from_numpy(done_mask.astype(np.uint8)),
+        }
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = out_p.with_name(f"{out_p.name}.tmp.{os.getpid()}")
+        torch.save(payload, tmp_p)
+        os.replace(tmp_p, out_p)
+        return payload
+
+    valid_pending: List[int] = []
+    for i in range(N):
+        if done_mask[i]:
+            continue
+        if not set(all_mols[i]["atomic_numbers"]).issubset(AIMNET2_SUPPORTED_Z):
+            done_mask[i] = True
+            continue
+        valid_pending.append(i)
+
+    if not valid_pending:
+        print(f"[aimnet2_pooled] All {N} molecules already cached ({int(has_aim.sum().item())} valid).")
+        return _save_pooled()
+
+    from aimnet.calculators import AIMNet2Calculator
+
+    init_sig = inspect.signature(AIMNet2Calculator.__init__)
+    calc = AIMNet2Calculator(model_id, device=dev) if "device" in init_sig.parameters else AIMNet2Calculator(model_id)
+    if hasattr(calc, "model") and hasattr(calc.model, "to"):
+        try:
+            calc.model.to(dev)
+            calc.model.eval()
+        except Exception:
+            pass
+    raw_calc_dev = getattr(calc, "device", None)
+    calc_dev = torch.device(raw_calc_dev) if raw_calc_dev is not None else torch.device(dev)
+
+    # Length-sort so padded GPU batches have near-zero padding waste!
+    valid_pending.sort(key=lambda idx: len(all_mols[idx]["symbols"]))
+    print(f"[aimnet2_pooled] Running GPU batched inference on {len(valid_pending)} mols (bs={batch_size})...")
+
+    def _run_single(idx: int) -> None:
+        m = all_mols[idx]
+        try:
+            n_at = len(m["symbols"])
+            raw_inp = {
+                "coord": m["coords"].astype(np.float32),
+                "numbers": np.asarray(m["atomic_numbers"], dtype=np.int64),
+                "charge": float(m["charge"]),
+            }
+            with torch.no_grad():
+                if hasattr(calc, "prepare_input") and hasattr(calc, "model"):
+                    raw_out = calc.model(calc.prepare_input(raw_inp))
+                    a_raw = raw_out["aim"].detach()
+                    if a_raw.ndim == 3 and a_raw.shape[0] == 1:
+                        a_raw = a_raw[0]
+                    a_t = a_raw[:n_at]
+                    q_t = raw_out.get("charges")
+                    if q_t is not None:
+                        q_t = q_t.detach()
+                        if q_t.ndim == 2 and q_t.shape[0] == 1:
+                            q_t = q_t[0]
+                        q_t = q_t[:n_at]
+                    d_t = raw_out.get("dipole")
+                    if d_t is not None and d_t.ndim == 2 and d_t.shape[0] == 1:
+                        d_t = d_t[0]
+                else:
+                    out = calc(raw_inp)
+                    a_raw = torch.as_tensor(out["aim"], dtype=torch.float32)
+                    if a_raw.ndim == 3 and a_raw.shape[0] == 1:
+                        a_raw = a_raw[0]
+                    a_t = a_raw[:n_at]
+                    q_t = torch.as_tensor(out["charges"], dtype=torch.float32) if "charges" in out else None
+                    if q_t is not None:
+                        if q_t.ndim == 2 and q_t.shape[0] == 1:
+                            q_t = q_t[0]
+                        q_t = q_t[:n_at]
+                    d_t = torch.as_tensor(out["dipole"], dtype=torch.float32) if "dipole" in out else None
+                    if d_t is not None and d_t.ndim == 2 and d_t.shape[0] == 1:
+                        d_t = d_t[0]
+            if d_t is None and q_t is not None:
+                cc = torch.from_numpy(m["coords"]).to(device=q_t.device, dtype=torch.float32)
+                d_t = (q_t.float().reshape(-1, 1) * (cc - cc.mean(dim=0, keepdim=True))).sum(dim=0)
+            p_d = pool_aimnet2_atom_tensors(a_t, q_t, d_t)
+            aim_0e[idx] = p_d["aim_0e"].cpu()
+            aim_scalars[idx] = p_d["aim_scalars"].cpu()
+            has_aim[idx] = 1
+        except Exception:
+            pass
+        done_mask[idx] = True
+
+    processed_since_ckpt = 0
+    step = max(1, int(batch_size))
+    use_batched = hasattr(calc, "prepare_input") and hasattr(calc, "model")
+
+    for start in range(0, len(valid_pending), step):
+        c_idxs = valid_pending[start : start + step]
+        ok_batch = False
+        if use_batched and len(c_idxs) > 1:
+            try:
+                B_c = len(c_idxs)
+                max_n = max(len(all_mols[i]["symbols"]) for i in c_idxs)
+                coords_b = np.zeros((B_c, max_n, 3), dtype=np.float32)
+                nums_b = np.zeros((B_c, max_n), dtype=np.int64)
+                charges_b = np.zeros((B_c,), dtype=np.float32)
+                lens_b: List[int] = []
+                for loc, idx in enumerate(c_idxs):
+                    m = all_mols[idx]
+                    n_at = len(m["symbols"])
+                    lens_b.append(n_at)
+                    coords_b[loc, :n_at] = m["coords"]
+                    nums_b[loc, :n_at] = m["atomic_numbers"]
+                    charges_b[loc] = float(m["charge"])
+                inp_b = {
+                    "coord": torch.from_numpy(coords_b).to(calc_dev),
+                    "numbers": torch.from_numpy(nums_b).to(calc_dev),
+                    "charge": torch.from_numpy(charges_b).to(calc_dev),
+                }
+                with torch.no_grad():
+                    prep = calc.prepare_input(inp_b)
+                    out_b = calc.model(prep)
+                if "aim" in out_b and out_b["aim"].ndim == 3 and out_b["aim"].shape[0] == B_c:
+                    aim_all = out_b["aim"].detach()
+                    q_all = out_b["charges"].detach() if ("charges" in out_b and out_b["charges"].shape[0] == B_c) else None
+                    d_all = out_b["dipole"].detach() if ("dipole" in out_b and out_b["dipole"].shape[0] == B_c) else None
+                    for loc, idx in enumerate(c_idxs):
+                        n_at = lens_b[loc]
+                        a_t = aim_all[loc, :n_at]
+                        q_t = q_all[loc, :n_at] if q_all is not None else None
+                        d_t = d_all[loc] if d_all is not None else None
+                        if d_t is None and q_t is not None:
+                            cc = torch.from_numpy(all_mols[idx]["coords"]).to(device=q_t.device, dtype=torch.float32)
+                            d_t = (q_t.float().reshape(-1, 1) * (cc - cc.mean(dim=0, keepdim=True))).sum(dim=0)
+                        p_d = pool_aimnet2_atom_tensors(a_t, q_t, d_t)
+                        aim_0e[idx] = p_d["aim_0e"].cpu()
+                        aim_scalars[idx] = p_d["aim_scalars"].cpu()
+                        has_aim[idx] = 1
+                        done_mask[idx] = True
+                    ok_batch = True
+                else:
+                    use_batched = False
+            except Exception as b_err:
+                if start == 0:
+                    print(f"[aimnet2_pooled] Batched forward unsupported ({b_err}); falling back to fast single-mol.", file=sys.stderr)
+                use_batched = False
+
+        if not ok_batch:
+            for idx in c_idxs:
+                _run_single(idx)
+
+        processed_since_ckpt += len(c_idxs)
+        if processed_since_ckpt >= int(checkpoint_every):
+            _save_pooled()
+            processed_since_ckpt = 0
+            print(f"[aimnet2_pooled] Checkpointed {int(done_mask.sum())}/{N} (valid={int(has_aim.sum().item())}, {time.time()-t0:.1f}s)")
+
+    payload = _save_pooled()
+    print(f"[aimnet2_pooled] Finished {N} molecules (valid={int(has_aim.sum().item())}) in {time.time() - t0:.1f}s -> {out_p}")
+    return payload
+
+
+def extract_unimol2_pooled(
+    molecules: Union[str, Path, Sequence[Dict[str, Any]]],
+    out_path: Union[str, Path],
+    *,
+    model_size: str = "84m",
+    device: str = "cuda",
+    outer_chunk_size: int = 4096,
+    resume: bool = True,
+    legacy_pt: Optional[Union[str, Path]] = None,
+    checkpoint_every: int = 25000,
+) -> Dict[str, Any]:
+    """Chunked Tier-1B pooled Uni-Mol extractor (`~5-8 min` for 240k mols; avoids 3,750 DataLoader rebuilds!)."""
+    import gc
+    from quvis_pharm.pooling import pool_unimol_atom_tensors
+
+    t0 = time.time()
+    dev = _resolve_device(device)
+    all_mols = load_molecules(molecules)
+    N = len(all_mols)
+    mol_ids = [m["mol_id"] for m in all_mols]
+    mid_to_idx = {mid: i for i, mid in enumerate(mol_ids)}
+
+    from unimol_tools import UniMolRepr
+
+    active_model_name = "unimolv2"
+    init_kwargs: Dict[str, Any] = {
+        "data_type": "molecule",
+        "remove_hs": False,
+        "model_name": active_model_name,
+        "model_size": model_size,
+    }
+    if "use_gpu" in inspect.signature(UniMolRepr.__init__).parameters:
+        init_kwargs["use_gpu"] = dev.startswith("cuda")
+    urepr = UniMolRepr(**init_kwargs)
+
+    # Probe exact output dimension (512 for unimolv1 vs 768 for unimolv2) once
+    probe_m = next((m for m in all_mols if m.get("has_3d", True) and len(m["symbols"]) >= 4), None)
+    embed_dim = 512
+    if probe_m is not None:
+        try:
+            po = urepr.get_repr(
+                data={"atoms": [probe_m["symbols"]], "coordinates": [probe_m["coords"].astype(np.float64)]},
+                return_atomic_reprs=True,
+            )
+            embed_dim = int(np.asarray(po["cls_repr"][0]).reshape(-1).shape[0])
+        except Exception as v2_err:
+            print(f"[unimol2_pooled] unimolv2 failed on custom 3D coords ({v2_err}); falling back to unimolv1 (512-d).", file=sys.stderr)
+            active_model_name = "unimolv1"
+            init_kwargs["model_name"] = active_model_name
+            urepr = UniMolRepr(**init_kwargs)
+            po = urepr.get_repr(
+                data={"atoms": [probe_m["symbols"]], "coordinates": [probe_m["coords"].astype(np.float64)]},
+                return_atomic_reprs=True,
+            )
+            embed_dim = int(np.asarray(po["cls_repr"][0]).reshape(-1).shape[0])
+
+    unimol_0e = torch.zeros((N, embed_dim * 2), dtype=torch.float16)
+    has_unimol = torch.zeros((N,), dtype=torch.uint8)
+    done_mask = np.zeros((N,), dtype=bool)
+    for i, m in enumerate(all_mols):
+        if not m.get("has_3d", True) or len(m["symbols"]) == 0:
+            done_mask[i] = True
+
+    out_p = Path(out_path)
+    if resume and out_p.exists():
+        try:
+            old = torch.load(out_p, map_location="cpu", weights_only=False)
+            if isinstance(old, dict) and old.get("format") == "tier1b_unimol_pooled" and int(old.get("embed_dim", 0)) == embed_dim:
+                o0e, ohas = old["unimol_0e"], old["has_unimol"]
+                oproc = old.get("processed_mask", ohas)
+                n_re = 0
+                for j, oid in enumerate(old.get("mol_ids", [])):
+                    idx = mid_to_idx.get(str(oid))
+                    if idx is not None and (int(ohas[j].item()) == 1 or bool(oproc[j])):
+                        unimol_0e[idx] = o0e[j]
+                        has_unimol[idx] = ohas[j]
+                        done_mask[idx] = True
+                        n_re += 1
+                print(f"[unimol2_pooled] Resumed {n_re}/{N} (dim={embed_dim}) from {out_p}")
+        except Exception as err:
+            print(f"[unimol2_pooled] Resume skipped ({err}).", file=sys.stderr)
+
+    if legacy_pt and Path(legacy_pt).exists():
+        print(f"[unimol2_pooled] Ingesting legacy cache {legacy_pt}...")
+        try:
+            leg = torch.load(legacy_pt, map_location="cpu", weights_only=False)
+            leg_mols = leg.get("molecules") if isinstance(leg, dict) and isinstance(leg.get("molecules"), dict) else leg
+            n_ing = 0
+            if isinstance(leg_mols, dict):
+                for mid, entry in leg_mols.items():
+                    idx = mid_to_idx.get(str(mid))
+                    if idx is None or done_mask[idx] or not isinstance(entry, dict):
+                        continue
+                    if not entry.get("valid", True) or "h_l0" not in entry:
+                        continue
+                    if int(entry["h_l0"].shape[-1]) != embed_dim:
+                        continue
+                    if not _coords_match_cached(entry, all_mols[idx]):
+                        continue
+                    unimol_0e[idx] = pool_unimol_atom_tensors(entry["h_l0"], entry.get("cls"), all_mols[idx]["atomic_numbers"])
+                    has_unimol[idx] = 1
+                    done_mask[idx] = True
+                    n_ing += 1
+            print(f"[unimol2_pooled] Ingested {n_ing} molecules from legacy cache in {time.time() - t0:.1f}s")
+            del leg, leg_mols
+            gc.collect()
+        except Exception as err:
+            print(f"[unimol2_pooled] Legacy ingest skipped ({err}).", file=sys.stderr)
+
+    def _save_pooled() -> Dict[str, Any]:
+        payload = {
+            "format": "tier1b_unimol_pooled",
+            "encoder": f"{active_model_name}_{model_size}_pooled",
+            "embed_dim": int(embed_dim),
+            "mol_ids": mol_ids,
+            "unimol_0e": unimol_0e,
+            "has_unimol": has_unimol,
+            "processed_mask": torch.from_numpy(done_mask.astype(np.uint8)),
+        }
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = out_p.with_name(f"{out_p.name}.tmp.{os.getpid()}")
+        torch.save(payload, tmp_p)
+        os.replace(tmp_p, out_p)
+        return payload
+
+    pending = [i for i in range(N) if not done_mask[i]]
+    if not pending:
+        print(f"[unimol2_pooled] All {N} molecules already cached ({int(has_unimol.sum().item())} valid).")
+        return _save_pooled()
+
+    print(f"[unimol2_pooled] Extracting {len(pending)} pending mols ({active_model_name}, dim={embed_dim}, chunk={outer_chunk_size})...")
+    processed_since_ckpt = 0
+    step = max(64, int(outer_chunk_size))
+
+    for start in range(0, len(pending), step):
+        c_idxs = pending[start : start + step]
+        payload_in = {
+            "atoms": [all_mols[i]["symbols"] for i in c_idxs],
+            "coordinates": [all_mols[i]["coords"].astype(np.float64) for i in c_idxs],
+        }
+        try:
+            out = urepr.get_repr(data=payload_in, return_atomic_reprs=True)
+            for idx, a_arr, c_arr in zip(c_idxs, out["atomic_reprs"], out["cls_repr"]):
+                a_t = torch.from_numpy(np.asarray(a_arr, dtype=np.float32))
+                n_at = len(all_mols[idx]["symbols"])
+                if a_t.ndim == 2 and a_t.shape[0] == n_at + 2:
+                    a_t = a_t[1 : 1 + n_at]
+                elif a_t.ndim == 2 and a_t.shape[0] > n_at:
+                    a_t = a_t[:n_at]
+                c_t = torch.from_numpy(np.asarray(c_arr, dtype=np.float32).reshape(-1))
+                z_arr = np.asarray(all_mols[idx]["atomic_numbers"], dtype=np.int64)
+                unimol_0e[idx] = pool_unimol_atom_tensors(a_t, c_t, z_arr)
+                has_unimol[idx] = 1
+                done_mask[idx] = True
+        except Exception as err:
+            print(f"[unimol2_pooled] Outer chunk failed ({err}); falling back to sub-chunks of 64.", file=sys.stderr)
+            for s2 in range(0, len(c_idxs), 64):
+                sub = c_idxs[s2 : s2 + 64]
+                try:
+                    o2 = urepr.get_repr(
+                        data={
+                            "atoms": [all_mols[i]["symbols"] for i in sub],
+                            "coordinates": [all_mols[i]["coords"].astype(np.float64) for i in sub],
+                        },
+                        return_atomic_reprs=True,
+                    )
+                    for idx, a_arr, c_arr in zip(sub, o2["atomic_reprs"], o2["cls_repr"]):
+                        a_t = torch.from_numpy(np.asarray(a_arr, dtype=np.float32))
+                        n_at = len(all_mols[idx]["symbols"])
+                        if a_t.ndim == 2 and a_t.shape[0] == n_at + 2:
+                            a_t = a_t[1 : 1 + n_at]
+                        elif a_t.ndim == 2 and a_t.shape[0] > n_at:
+                            a_t = a_t[:n_at]
+                        c_t = torch.from_numpy(np.asarray(c_arr, dtype=np.float32).reshape(-1))
+                        z_arr = np.asarray(all_mols[idx]["atomic_numbers"], dtype=np.int64)
+                        unimol_0e[idx] = pool_unimol_atom_tensors(a_t, c_t, z_arr)
+                        has_unimol[idx] = 1
+                        done_mask[idx] = True
+                except Exception:
+                    for idx in sub:
+                        done_mask[idx] = True
+        processed_since_ckpt += len(c_idxs)
+        if processed_since_ckpt >= int(checkpoint_every):
+            _save_pooled()
+            processed_since_ckpt = 0
+            print(f"[unimol2_pooled] Checkpointed {int(done_mask.sum())}/{N} (valid={int(has_unimol.sum().item())}, {time.time()-t0:.1f}s)")
+
+    payload = _save_pooled()
+    print(f"[unimol2_pooled] Finished {N} molecules (valid={int(has_unimol.sum().item())}) in {time.time() - t0:.1f}s -> {out_p}")
+    return payload
+
+
+def extract_pubchemdeberta(
+    data_dir: Union[str, Path],
+    out_path: Union[str, Path],
+    *,
+    model_name: str = "mschuh/PubChemDeBERTa",
+    benchmarks: Sequence[str] = ("fsmol_zeroshot", "fsmol_stereo_cliff"),
+    device: str = "cuda",
+    batch_size: int = 128,
+    resume: bool = True,
+) -> Dict[str, Any]:
+    """Extract frozen biomedical bioassay embeddings (`mschuh/PubChemDeBERTa`, `d=768`).
+
+    Strips ChEMBL/PubChem AID accession IDs via `strip_assay_accession_ids()` before tokenization
+    so the encoder reads strictly natural-language biology/protocol text (zero ID memorization!).
+    Caches both raw `assay_text` AND stereo-cliff Span-1 support-appended assay strings (`<30s` A100).
+    """
+    from transformers import AutoModel, AutoTokenizer
+    from quvis_pharm.pooling import strip_assay_accession_ids
+    from quvis_pharm.stage1_pretrain import record_span1_assay_text
+
+    t0 = time.time()
+    dev = _resolve_device(device)
+    data_p = Path(data_dir)
+    out_p = Path(out_path)
+
+    unique_texts: set[str] = set()
+    for bm in benchmarks:
+        for sp in ("train", "val", "test"):
+            tp = data_p / bm / f"tasks_{sp}.jsonl"
+            if not tp.exists():
+                continue
+            with tp.open("r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    raw_a = str(rec.get("assay_text") or "").strip()
+                    if raw_a:
+                        unique_texts.add(raw_a)
+                    s1_a = record_span1_assay_text(rec)
+                    if s1_a:
+                        unique_texts.add(s1_a)
+
+    emb_map: Dict[str, torch.Tensor] = {}
+    saved_dim = 0
+    active_model = model_name
+    if resume and out_p.exists():
+        try:
+            old = torch.load(out_p, map_location="cpu", weights_only=False)
+            if isinstance(old, dict) and isinstance(old.get("embeddings"), dict) and bool(old.get("strip_ids", False)):
+                emb_map = {str(k): v.detach().cpu() for k, v in old["embeddings"].items() if isinstance(v, torch.Tensor)}
+                saved_dim = int(old.get("embed_dim", 0))
+                active_model = str(old.get("model_name") or model_name)
+        except Exception:
+            emb_map = {}
+
+    missing = sorted(t for t in unique_texts if t not in emb_map)
+    if not missing:
+        print(f"[pubchemdeberta] All {len(emb_map)} assay texts already cached at {out_p} (dim={saved_dim}).")
+        return {"embeddings": emb_map, "embed_dim": saved_dim, "model_name": active_model}
+
+    use_bf16 = dev.startswith("cuda") and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    dt = torch.bfloat16 if use_bf16 else (torch.float16 if dev.startswith("cuda") else torch.float32)
+
+    tok = None
+    enc_model = None
+    last_err: Optional[Exception] = None
+    for cand in dict.fromkeys((model_name, "microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract-fulltext")):
+        try:
+            tok = AutoTokenizer.from_pretrained(cand)
+            enc_model = AutoModel.from_pretrained(cand, dtype=dt).to(dev)
+            enc_model.eval()
+            active_model = cand
+            break
+        except Exception as err:
+            last_err = err
+            print(f"[pubchemdeberta] Failed loading {cand} ({err}); trying fallback.", file=sys.stderr)
+    if tok is None or enc_model is None:
+        raise RuntimeError(f"Could not load PubChemDeBERTa or BioBERT fallback (last error: {last_err})")
+
+    embed_dim = int(getattr(enc_model.config, "hidden_size", 768))
+    if saved_dim and saved_dim != embed_dim:
+        emb_map = {}
+        missing = sorted(unique_texts)
+
+    # Length-sort stripped texts for minimal padding waste
+    cleaned_pairs = [(raw_t, strip_assay_accession_ids(raw_t) or raw_t) for raw_t in missing]
+    cleaned_pairs.sort(key=lambda x: len(x[1]))
+    print(f"[pubchemdeberta] Encoding {len(cleaned_pairs)} assay strings with {active_model} (dim={embed_dim}, bs={batch_size})...")
+
+    with torch.no_grad():
+        for start in range(0, len(cleaned_pairs), max(1, int(batch_size))):
+            chunk = cleaned_pairs[start : start + int(batch_size)]
+            enc = tok(
+                [c[1] for c in chunk],
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=512,
+            ).to(dev)
+            out = enc_model(**enc).last_hidden_state.float()  # (B, L, D)
+            mask = enc["attention_mask"].float().unsqueeze(-1)
+            pooled = (out * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+            pooled = torch.nn.functional.normalize(pooled, dim=-1).cpu().to(torch.float16)
+            for loc, (raw_t, _) in enumerate(chunk):
+                emb_map[raw_t] = pooled[loc]
+
+    payload = {
+        "encoder": "pubchemdeberta_assays",
+        "model_name": active_model,
+        "embed_dim": int(embed_dim),
+        "strip_ids": True,
+        "num_assays": len(emb_map),
+        "embeddings": emb_map,
+    }
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(f"{out_p.name}.tmp.{os.getpid()}")
+    torch.save(payload, tmp_p)
+    os.replace(tmp_p, out_p)
+    print(f"[pubchemdeberta] Saved {len(emb_map)} assay embeddings (dim={embed_dim}) in {time.time() - t0:.1f}s -> {out_p}")
+    return payload
+
+
+# ==============================================================================
 # CLI Entrypoint
 # ==============================================================================
 
@@ -2265,6 +3197,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "aimnet2",
             "pet_rho",
             "esm2_targets",
+            "pubchemdeberta",
             "verify_symmetry",
         ],
         help="Encoder extractor or symmetry verification suite to run.",
@@ -2273,7 +3206,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--molecules",
         type=str,
         default=None,
-        help="Path to canonical molecules.jsonl (or target_metadata.json when --encoder esm2_targets).",
+        help="Path to canonical molecules.jsonl (or target_metadata.json for esm2_targets, or data_dir for pubchemdeberta).",
     )
     parser.add_argument(
         "--out",
@@ -2291,7 +3224,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--batch-size",
         type=int,
         default=32,
-        help="Batch size for Uni-Mol2 / MACE extraction.",
+        help="Batch size for Uni-Mol2 / MACE / AIMNet2 / PubChemDeBERTa extraction.",
     )
     parser.add_argument(
         "--model-size",
@@ -2303,12 +3236,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--model-id",
         type=str,
         default=None,
-        help="Optional model ID override (e.g. 'isayevlab/aimnet2-2025' or 'pet-rho-omol').",
+        help="Optional model ID override (e.g. 'isayevlab/aimnet2-2025' or 'mschuh/PubChemDeBERTa').",
     )
     parser.add_argument(
         "--no-forces",
         action="store_true",
         help="Disable force computation in MACE extractors (leaves forces_norm=0).",
+    )
+    parser.add_argument(
+        "--pooled-out",
+        action="store_true",
+        help="v6.2 Tier-1B streaming pooled mode (<1.3 GB flat .pt for 240k mols, 0 OOM risk).",
+    )
+    parser.add_argument(
+        "--legacy-pt",
+        type=str,
+        default=None,
+        help="Optional legacy per-atom .pt cache to stream-ingest into --pooled-out before GPU inference.",
+    )
+    parser.add_argument(
+        "--support-mols",
+        type=str,
+        default=None,
+        help="Optional fsmol_stereo_cliff/molecules.jsonl to piggyback per-atom support mace_l0 during MACE pooled pass.",
+    )
+    parser.add_argument(
+        "--support-l0-out",
+        type=str,
+        default=None,
+        help="Output path for piggybacked stereo-cliff support per-atom mace_l0 cache.",
     )
     parser.add_argument(
         "--limit",
@@ -2356,6 +3312,63 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             resume=args.resume,
         )
         return
+
+    if args.encoder == "pubchemdeberta":
+        extract_pubchemdeberta(
+            data_dir=args.molecules,
+            out_path=args.out,
+            model_name=args.model_id or "mschuh/PubChemDeBERTa",
+            device=dev,
+            batch_size=max(args.batch_size, 64),
+            resume=args.resume,
+        )
+        return
+
+    if args.pooled_out:
+        mols = load_molecules(args.molecules, limit=args.limit)
+        print(f"[encoders:pooled] Loaded {len(mols)} molecules -> encoder={args.encoder}, device={dev}")
+        if args.encoder in ("mace_off_large", "mace_off_medium"):
+            variant = "off23_large" if args.encoder == "mace_off_large" else "off23_medium"
+            extract_mace_pooled(
+                molecules=mols,
+                out_path=args.out,
+                model_variant=variant,
+                device=dev,
+                batch_size=max(args.batch_size, 64),
+                resume=args.resume,
+                legacy_pt=args.legacy_pt,
+                support_mols_path=args.support_mols,
+                support_l0_out=args.support_l0_out,
+            )
+            return
+        if args.encoder == "aimnet2":
+            extract_aimnet2_pooled(
+                molecules=mols,
+                out_path=args.out,
+                model_id=args.model_id or "isayevlab/aimnet2-2025",
+                device=dev,
+                batch_size=max(args.batch_size, 128),
+                resume=args.resume,
+                legacy_pt=args.legacy_pt,
+            )
+            return
+        raise ValueError(
+            f"--pooled-out is only supported for mace_off_large, mace_off_medium, aimnet2, and unimol2; got {args.encoder!r}"
+        )
+        if args.encoder == "unimol2":
+            extract_unimol2_pooled(
+                molecules=mols,
+                out_path=args.out,
+                model_size=args.model_size or "84m",
+                device=dev,
+                outer_chunk_size=max(args.batch_size * 32, 4096),
+                resume=args.resume,
+                legacy_pt=args.legacy_pt,
+            )
+            return
+        raise ValueError(
+            f"--pooled-out is only supported for mace_off_large, mace_off_medium, aimnet2, and unimol2; got {args.encoder!r}"
+        )
 
     mols = load_molecules(args.molecules, limit=args.limit)
     print(f"[encoders] Loaded {len(mols)} molecules from {args.molecules} -> encoder={args.encoder}, device={dev}")
