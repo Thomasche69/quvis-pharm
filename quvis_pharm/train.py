@@ -2076,20 +2076,33 @@ def train_main(args: argparse.Namespace) -> Path:
             # Default missing key in legacy v4 latest.pt to 0 so resuming v4 never adds a retroactive freeze!
             eff_stage1_freeze_steps = int(rt_ckpt.get("stage1_freeze_steps", 0))
 
+    def _non_llm_state_shapes(m: nn.Module) -> Dict[str, Tuple[int, ...]]:
+        """Collect non-LLM parameter/buffer shapes without ever calling `m.llm.state_dict()`
+        (avoids walking 35B params / 38 GiB CPU PLE / bitsandbytes 4-bit quant_state on warm-start!)."""
+        shapes: Dict[str, Tuple[int, ...]] = {}
+        for cname, child in m.named_children():
+            if cname == "llm":
+                continue
+            for k, v in child.state_dict().items():
+                shapes[f"{cname}.{k}"] = tuple(v.shape)
+        for pname, p in m.named_parameters(recurse=False):
+            shapes[pname] = tuple(p.shape)
+        return shapes
+
     if getattr(args, "init_from_stage1", None):
         from quvis_pharm.distill import resolve_checkpoint_path
 
         s1_path = resolve_checkpoint_path(args.init_from_stage1, cache_dir=args.cache_dir)
         s1_ckpt = torch.load(s1_path, map_location="cpu", weights_only=False)
         s1_state_raw = s1_ckpt.get("model_state") or {}
-        cur_sd = model.state_dict()
+        cur_shapes = _non_llm_state_shapes(model)
         loadable_prefixes = ("packer.", "target_esm2_proj.", "eta_esm2", "heads.")
         s1_matched = {
             k: v
             for k, v in s1_state_raw.items()
             if (k.startswith(loadable_prefixes) or k == "eta_esm2")
-            and k in cur_sd
-            and tuple(cur_sd[k].shape) == tuple(v.shape)
+            and k in cur_shapes
+            and cur_shapes[k] == tuple(v.shape)
         }
         _, unexpected_s1 = model.load_state_dict(s1_matched, strict=False)
         # Protect ONLY parameters actually trained in Stage 1 (recorded in `trained_keys`) so
@@ -2145,11 +2158,11 @@ def train_main(args: argparse.Namespace) -> Path:
 
         init_path = resolve_checkpoint_path(args.init_packer_from, cache_dir=args.cache_dir)
         init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
-        cur_sd = model.state_dict()
+        cur_shapes = _non_llm_state_shapes(model)
         packer_state = {
             k: v
             for k, v in (init_ckpt.get("model_state") or {}).items()
-            if k.startswith("packer.") and k in cur_sd and tuple(cur_sd[k].shape) == tuple(v.shape)
+            if k.startswith("packer.") and k in cur_shapes and cur_shapes[k] == tuple(v.shape)
         }
         missing, unexpected = model.load_state_dict(packer_state, strict=False)
         logger.info(
