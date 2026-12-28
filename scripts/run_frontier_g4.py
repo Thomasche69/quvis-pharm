@@ -88,7 +88,17 @@ def run_pipeline(args: argparse.Namespace) -> None:
     resolved_distill_targets: Optional[Path] = Path(args.distill_targets) if args.distill_targets else None
     if args.teacher_checkpoint and (2 in stages):
         if resolved_distill_targets is None:
-            t_slug = str(args.teacher_checkpoint).rstrip("/").split("/")[-1].replace(".pt", "").replace(".", "_")
+            import hashlib as _hl
+
+            t_raw = str(args.teacher_checkpoint).rstrip("/")
+            t_parts = [pt for pt in t_raw.split("/") if pt]
+            t_leaf = t_parts[-1].replace(".pt", "").replace(".", "_") if t_parts else "teacher"
+            if t_leaf.lower() in ("best", "latest", "state"):
+                g4_part = next((pt for pt in reversed(t_parts) if pt.startswith("g4_")), None)
+                t_hash = _hl.blake2b(t_raw.encode("utf-8"), digest_size=4).hexdigest()
+                t_slug = f"{g4_part}_{t_hash}" if g4_part else f"{t_leaf}_{t_hash}"
+            else:
+                t_slug = t_leaf
             base_dir = Path(args.cache_dir) if args.cache_dir else out_root
             resolved_distill_targets = base_dir / f"teacher_targets_{t_slug}.pt"
         distill_cmd = [
@@ -126,6 +136,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 if done_s1 and not args.force_retrain and not args.dry_run:
                     print(f"[run_frontier_g4] Reusing completed Stage-1 checkpoint: {existing_s1}", flush=True)
                 elif args.stage1_mode == "dual_cached":
+                    is_large_bb = any(tok in backbone_id.lower() for tok in ("35b", "30b", "27b"))
+                    ext_bs = min(16, int(args.eval_batch_size)) if is_large_bb else 32
                     cmd1 = [
                         py, "-m", "quvis_pharm.stage1_pretrain",
                         "--llm-name", backbone_id,
@@ -135,6 +147,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                         "--out-dir", str(s1_dir),
                         "--epochs", str(args.epochs_stage1),
                         "--batch-size", str(args.batch_size_stage1),
+                        "--extract-batch-size", str(ext_bs),
                         "--max-seq-len", str(args.max_seq_len),
                         "--lr", str(args.stage1_lr),
                         "--seed", str(seed),
@@ -216,11 +229,17 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     # Always pass matching warm-start flags alongside --resume-training so param groups match!
                     if stage1_ckpt is not None and not skip_s1_smiles:
                         if args.stage1_mode == "dual_cached":
-                            cmd2.extend(["--init-from-stage1", str(stage1_ckpt), "--stage1-lr-scale", str(args.stage1_lr_scale)])
+                            cmd2.extend([
+                                "--init-from-stage1", str(stage1_ckpt),
+                                "--stage1-lr-scale", str(args.stage1_lr_scale),
+                                "--stage1-freeze-steps", str(args.stage1_freeze_steps),
+                            ])
                         else:
                             cmd2.extend(["--init-packer-from", str(stage1_ckpt)])
                     elif args.init_packer_from_teacher and args.teacher_checkpoint:
                         cmd2.extend(["--init-packer-from", str(args.teacher_checkpoint)])
+                    if int(args.val_gen_samples) >= 0:
+                        cmd2.extend(["--val-gen-samples", str(args.val_gen_samples)])
                     s2_latest = s2_dir / "state" / "latest.pt"
                     if s2_latest.exists() and not args.force_retrain and not args.dry_run:
                         print(f"[run_frontier_g4] Auto-resuming incomplete Stage-2 run from: {s2_latest}", flush=True)
@@ -379,9 +398,15 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     cmd_a.extend(["--cache-dir", str(args.cache_dir)])
                 if abl_name != "noext_h4" and s1_ref.exists():
                     if args.stage1_mode == "dual_cached":
-                        cmd_a.extend(["--init-from-stage1", str(s1_ref), "--stage1-lr-scale", str(args.stage1_lr_scale)])
+                        cmd_a.extend([
+                            "--init-from-stage1", str(s1_ref),
+                            "--stage1-lr-scale", str(args.stage1_lr_scale),
+                            "--stage1-freeze-steps", str(args.stage1_freeze_steps),
+                        ])
                     else:
                         cmd_a.extend(["--init-packer-from", str(s1_ref)])
+                if int(args.val_gen_samples) >= 0:
+                    cmd_a.extend(["--val-gen-samples", str(args.val_gen_samples)])
                 abl_latest = abl_dir / "state" / "latest.pt"
                 if abl_latest.exists() and not args.force_retrain and not args.dry_run:
                     cmd_a.extend(["--resume-training", str(abl_latest)])
@@ -421,7 +446,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="End-to-end QuVis-Pharm v4 frontier pipeline.")
+    p = argparse.ArgumentParser(description="End-to-end QuVis-Pharm v5 frontier pipeline.")
     p.add_argument("--backbone", type=str, default="qwen3.5-9b")
     p.add_argument("--quantization", choices=("bf16", "4bit"), default="bf16")
     p.add_argument("--stages", type=str, default="1,2")
@@ -436,6 +461,8 @@ def main() -> int:
     p.add_argument("--epochs-stage1", type=int, default=15)
     p.add_argument("--stage1-lr", type=float, default=5e-4)
     p.add_argument("--stage1-lr-scale", type=float, default=0.15)
+    p.add_argument("--stage1-freeze-steps", type=int, default=-1)
+    p.add_argument("--val-gen-samples", type=int, default=-1)
     p.add_argument("--max-steps-stage1", type=int, default=800)
     p.add_argument("--max-steps-stage2", type=int, default=1600)
     p.add_argument("--max-steps-stage3", type=int, default=150)

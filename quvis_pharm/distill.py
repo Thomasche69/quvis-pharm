@@ -156,14 +156,16 @@ def export_teacher_targets_from_model(
         pair_groups: Dict[str, List[str]] = defaultdict(list)
 
         for batch_idx, batch in enumerate(loader):
-            with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
-                out = model(batch, lm_loss_weight=0.0, task_loss_weight=0.0)
-                out_mir = (
-                    model(batch, lm_loss_weight=0.0, task_loss_weight=0.0, mirror_flip=True)
-                    if bm == "chidek_optical"
-                    else None
-                )
-            model.clear_bridge_context()
+            try:
+                with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+                    out = model(batch, lm_loss_weight=0.0, task_loss_weight=0.0)
+                    out_mir = (
+                        model(batch, lm_loss_weight=0.0, task_loss_weight=0.0, mirror_flip=True)
+                        if bm == "chidek_optical"
+                        else None
+                    )
+            finally:
+                model.clear_bridge_context()
             pred = out["preds_by_benchmark"].get(bm)
             if pred is None:
                 continue

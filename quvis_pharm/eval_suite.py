@@ -619,14 +619,22 @@ def load_model_from_checkpoint(
     raw_cfg = ckpt.get("model_config") or {}
     cfg = ModelConfig.from_dict(raw_cfg)
     st = ckpt.get("model_state") or {}
-    # Auto-detect legacy v3 checkpoints (1-layer fsmol_llm_proj + cliff_llm_proj) for lossless eval & distillation!
+    # Auto-detect legacy v3 & v4 checkpoints for 100% lossless eval & distillation!
     if "head_version" not in raw_cfg:
         if "heads.cliff_llm_proj.1.weight" in st or (
             isinstance(st.get("heads.fsmol_llm_proj.2.weight"), torch.Tensor)
+            and "heads.fsmol_llm_proj.6.weight" not in st
             and int(st["heads.fsmol_llm_proj.2.weight"].shape[0]) == int(cfg.d_level)
         ):
             cfg.head_version = 3
             logger.info("Auto-detected legacy v3 readout heads in %s; loading head_version=3.", checkpoint_path)
+        elif (
+            "heads.cliff_odd_proj.fc1.weight" in st
+            and "heads.cliff_local_odd_scale" not in st
+            and "heads.fsmol_assay_bow_proj.1.weight" not in st
+        ):
+            cfg.head_version = 4
+            logger.info("Auto-detected legacy v4 readout heads in %s; loading head_version=4.", checkpoint_path)
     if eff_dtype is not None:
         cfg.dtype = eff_dtype
     if load_in_4bit is not None:

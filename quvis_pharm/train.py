@@ -37,6 +37,7 @@ import torch.nn.functional as F
 from sklearn.metrics import average_precision_score, roc_auc_score
 from torch.utils.data import DataLoader, Dataset, Sampler
 
+from quvis_pharm.baselines import compute_hashed_assay_bow
 from quvis_pharm.model import (
     VALID_ARMS,
     VALID_BRIDGES,
@@ -536,6 +537,8 @@ class FeatureCacheStore:
         if self.target_esm2 and self.target_esm2_dim > 0:
             fdims.target_esm2_dim = int(self.target_esm2_dim)
             fdims.has_target_esm2 = True
+        fdims.assay_bow_dim = 2048
+        fdims.has_assay_bow = True
         return fdims
 
 
@@ -596,6 +599,7 @@ class QuantumMolDataset(Dataset):
         self.support_override = list(support_override) if support_override is not None else None
         self.seed = int(seed)
         self._epoch_counter = 0
+        self._bow_cache: Dict[str, torch.Tensor] = {}
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch_counter = int(epoch)
@@ -730,6 +734,13 @@ class QuantumMolDataset(Dataset):
             y_reg = float("nan")
 
         assay_chembl_id = str(meta.get("assay_chembl_id") or "")
+        if assay_txt:
+            bow_t = self._bow_cache.get(assay_txt)
+            if bow_t is None:
+                bow_t = torch.from_numpy(compute_hashed_assay_bow(assay_txt, dim=2048))
+                self._bow_cache[assay_txt] = bow_t
+        else:
+            bow_t = torch.zeros((2048,), dtype=torch.float32)
         return {
             "task_id": str(rec.get("task_id", f"idx_{idx}")),
             "benchmark": bm,
@@ -738,6 +749,7 @@ class QuantumMolDataset(Dataset):
             "mol_b": mol_b,
             "smiles": non_iso,
             "assay_text": assay_txt,
+            "assay_bow": bow_t,
             "question_text": q_raw,
             "assay_chembl_id": assay_chembl_id,
             "target_chembl_id": target_chembl_id,
@@ -812,6 +824,12 @@ class QuantumBatchCollator:
                     target_esm2_t[b] = tv
                     has_esm2_t[b] = True
 
+        assay_bow_t: Optional[torch.Tensor] = (
+            torch.stack([it["assay_bow"] for it in items], dim=0)
+            if items and isinstance(items[0].get("assay_bow"), torch.Tensor)
+            else None
+        )
+
         batch: Dict[str, Any] = {
             "task_ids": [it["task_id"] for it in items],
             "benchmarks": [it["benchmark"] for it in items],
@@ -820,6 +838,7 @@ class QuantumBatchCollator:
             "mol_b": [it["mol_b"] for it in items],
             "smiles": [it["smiles"] for it in items],
             "assay_texts": [it["assay_text"] for it in items],
+            "assay_bow": assay_bow_t,
             "assay_chembl_ids": [it["assay_chembl_id"] for it in items],
             "target_chembl_ids": [it.get("target_chembl_id", "") for it in items],
             "target_esm2": target_esm2_t,
@@ -889,14 +908,15 @@ class QuantumBatchCollator:
                     w_ids = []
 
                 # Truncate ONLY Span 1 using a shared fixed cap `span1_cap` (identical to stage1_pretrain.py!)
-                # so Stage-1 & Stage-2 Span-1 tokens match bit-exact AND SMILES length never leaks into h_assay!
+                # Reserve `s1_need = min(len(s1_ids), span1_cap)` BEFORE trimming `s2_ids` so long SMILES
+                # NEVER shrink Span 1 below Stage-1 `span1_cap` (exact Stage-1/2 parity & zero length leak!).
                 budget_text = max(48, self.max_seq_len - prefix_reserve)
                 span1_cap = max(64, int(self.max_seq_len) - 192)
-                min_s1 = min(len(s1_ids), max(16, budget_text // 4)) if s1_ids else 0
-                if len(s2_ids) + len(t_ids) + min_s1 > budget_text:
-                    max_s2 = max(16, budget_text - len(t_ids) - min_s1)
+                s1_need = min(len(s1_ids), span1_cap) if s1_ids else 0
+                if len(s2_ids) + len(t_ids) + s1_need > budget_text:
+                    max_s2 = max(16, budget_text - len(t_ids) - s1_need)
                     s2_ids = s2_ids[-max_s2:]  # keep question + "\nAnswer: <answer>" tail!
-                max_s1 = min(span1_cap, max(min_s1, budget_text - len(s2_ids) - len(t_ids)))
+                max_s1 = min(span1_cap, max(s1_need, budget_text - len(s2_ids) - len(t_ids)))
                 if len(s1_ids) > max_s1:
                     h_keep = max(8, int(max_s1 * 0.75))
                     t_keep = max(0, max_s1 - h_keep)
@@ -1265,6 +1285,8 @@ def _make_assay_shuffle_batch(batch: Dict[str, Any], generator: Optional[torch.G
         out["target_esm2"] = batch["target_esm2"][perm_t]
     if batch.get("has_target_esm2") is not None:
         out["has_target_esm2"] = batch["has_target_esm2"][perm_t]
+    if batch.get("assay_bow") is not None:
+        out["assay_bow"] = batch["assay_bow"][perm_t]
     if batch.get("support_mols") is not None:
         out["support_mols"] = [batch["support_mols"][j] for j in perm]
     if batch.get("support_labels") is not None:
@@ -1663,6 +1685,7 @@ def evaluate_validation_score(
     max_val_per_benchmark: int = 2048,
     eval_gen_samples: int = 0,
     gen_max_new_tokens: int = 24,
+    gen_weight: float = 0.30,
 ) -> Dict[str, float]:
     """Evaluate validation split across ALL 40 FS-Mol val assays (no 12-assay truncation!)
     with pharmacology-prioritized weighting (70% FS-Mol AUROC+ΔAUPRC, 15% stereo_cliff, 15% chidek)."""
@@ -1777,23 +1800,57 @@ def evaluate_validation_score(
         weighted_num += 0.15 * (2.0 * (avg_ch - 0.5))
         weighted_den += 0.15
 
-    # Optional stratified generation accuracy check (used by Stage-3 GRPO checkpoint selection!)
+    # Optional stratified generation accuracy check (used by Stage-2 & Stage-3 checkpoint selection!)
     if eval_gen_samples > 0 and model.mode == "llm_full" and model.llm is not None and model.tokenizer is not None:
         gen_recs: List[Dict[str, Any]] = []
         verif_bms = [k for k in sorted(by_bm_recs.keys()) if k in VERIFIABLE_GRPO_BENCHMARKS]
         per_bm_g = max(4, eval_gen_samples // max(len(verif_bms), 1))
         for bm_k in verif_bms:
             rk = by_bm_recs[bm_k]
-            if bm_k in ("fsmol_stereo_cliff", "chidek_optical"):
-                # Keep matched pairs intact!
-                gen_recs.extend(rk[: (per_bm_g // 2) * 2])
+            if bm_k == "fsmol_zeroshot":
+                # Stratified 1 Active + 1 Inactive per distinct val assay (never class-imbalanced!)
+                by_a_g: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = defaultdict(lambda: ([], []))
+                for r in rk:
+                    aid_g = str((r.get("metadata") or {}).get("assay_chembl_id") or "")
+                    if int(r.get("target_value", 0)) == 1:
+                        by_a_g[aid_g][0].append(r)
+                    else:
+                        by_a_g[aid_g][1].append(r)
+                picked_g: List[Dict[str, Any]] = []
+                for aid_g in sorted(a for a, (ps, ns) in by_a_g.items() if ps and ns):
+                    picked_g.append(by_a_g[aid_g][0][0])
+                    picked_g.append(by_a_g[aid_g][1][0])
+                    if len(picked_g) >= per_bm_g:
+                        break
+                gen_recs.extend(picked_g[:per_bm_g] if picked_g else rk[:per_bm_g])
+            elif bm_k in ("fsmol_stereo_cliff", "chidek_optical"):
+                # Keep matched pairs intact, prioritizing enantiomers first then diastereomers!
+                by_p_g: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+                for r in rk:
+                    pid_g = str((r.get("metadata") or {}).get("pair_id") or r.get("task_id"))
+                    by_p_g[pid_g].append(r)
+                en_pids = sorted(
+                    pid for pid, grp in by_p_g.items()
+                    if len(grp) == 2 and (grp[0].get("metadata") or {}).get("subset") == "enantiomer"
+                )
+                oth_pids = sorted(pid for pid, grp in by_p_g.items() if len(grp) == 2 and pid not in en_pids)
+                picked_p: List[Dict[str, Any]] = []
+                for pid in en_pids + oth_pids:
+                    if len(picked_p) + 2 > per_bm_g:
+                        break
+                    picked_p.extend(by_p_g[pid])
+                gen_recs.extend(picked_p if picked_p else rk[: (per_bm_g // 2) * 2])
             else:
                 st_g = max(1, len(rk) // per_bm_g)
                 gen_recs.extend(rk[::st_g][:per_bm_g])
         if gen_recs:
-            ds_g = QuantumMolDataset(gen_recs, cache, prompt_mode="blind", seed=seed)
-            loader_g = DataLoader(ds_g, batch_size=min(batch_size, 4), shuffle=False, num_workers=0, collate_fn=collator)
+            gen_pm = "with_smiles" if (prompt_mode == "with_smiles" or getattr(model, "arm", "") == "smiles_only") else "blind"
+            ds_g = QuantumMolDataset(gen_recs, cache, prompt_mode=gen_pm, seed=seed)
+            is_large_llm = (model.d_hidden >= 4096) or (model.llm is not None and model._is_moe_model(model.llm))
+            gen_bs = min(batch_size, 2 if is_large_llm else 4)
+            loader_g = DataLoader(ds_g, batch_size=max(1, gen_bs), shuffle=False, num_workers=0, collate_fn=collator)
             gen_ok: List[float] = []
+            gen_parsed: List[float] = []
             for gb in loader_g:
                 with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
                     g_txts = model.generate_text(gb, max_new_tokens=gen_max_new_tokens, do_sample=False)
@@ -1802,11 +1859,15 @@ def evaluate_validation_score(
                     yc = float(y_cls_t[i].item()) if math.isfinite(float(y_cls_t[i].item())) else None
                     gold = _canonical_target_answer(gb["target_texts"][i], gb["benchmarks"][i], y_cls=yc)
                     pred, _ = parse_generated_answer(str(g_txts[i]), gb["benchmarks"][i])
+                    gen_parsed.append(1.0 if pred is not None else 0.0)
                     gen_ok.append(1.0 if (gold is not None and pred == gold) else 0.0)
             val_gen = float(np.mean(gen_ok)) if gen_ok else 0.0
+            val_gen_pr = float(np.mean(gen_parsed)) if gen_parsed else 0.0
             metrics["val_gen_acc"] = val_gen
-            weighted_num += 0.30 * (2.0 * (val_gen - 0.5))
-            weighted_den += 0.30
+            metrics["val_gen_parse_rate"] = val_gen_pr
+            gw = max(0.0, float(gen_weight))
+            weighted_num += gw * (2.0 * (val_gen - 0.5))
+            weighted_den += gw
 
     metrics["val_score"] = float(weighted_num / weighted_den) if weighted_den > 0.0 else 0.0
     return metrics
@@ -1861,6 +1922,7 @@ def build_optimizer_and_scheduler(
     gate_lr_scale: float = 1.5,
     stage1_warm_keys: Optional[set[str]] = None,
     stage1_lr_scale: float = 0.15,
+    stage1_freeze_steps: int = 0,
     res_gate_lr_scale: float = 1.0,
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
     gate_params: List[nn.Parameter] = []
@@ -1879,8 +1941,8 @@ def build_optimizer_and_scheduler(
         if not p.requires_grad:
             continue
         no_wd = _is_no_weight_decay_param(name, p)
-        if warm_set and name in warm_set and stage1_lr_scale < 0.999:
-            # Protect Stage-1 converged dual-encoder / packer / ESM-2 / chiral weights with gentle LR!
+        if warm_set and name in warm_set and (stage1_lr_scale < 0.999 or stage1_freeze_steps > 0):
+            # Protect Stage-1 converged dual-encoder / packer / ESM-2 / chiral weights with warmup freeze + gentle LR!
             (stage1_nodecay if no_wd else stage1_decay).append(p)
             continue
         if "llm_res_gate" in name and res_gate_lr_scale < 0.999:
@@ -1897,31 +1959,43 @@ def build_optimizer_and_scheduler(
             (chem_nodecay if no_wd else chem_decay).append(p)
 
     groups: List[Dict[str, Any]] = []
+    group_is_s1: List[bool] = []
     if chem_decay:
         groups.append({"params": chem_decay, "lr": lr, "weight_decay": weight_decay})
+        group_is_s1.append(False)
     if chem_nodecay:
         groups.append({"params": chem_nodecay, "lr": lr, "weight_decay": 0.0})
+        group_is_s1.append(False)
     if gate_params:
         # Gentle 1.5x gate LR (1.0x in Stage 3) so q/k/v/o_proj align first without slamming gates shut!
         groups.append({"params": gate_params, "lr": lr * gate_lr_scale, "weight_decay": 0.0})
+        group_is_s1.append(False)
     if res_gate_params:
         groups.append({"params": res_gate_params, "lr": lr * res_gate_lr_scale, "weight_decay": 0.0})
+        group_is_s1.append(False)
     if packer_decay:
         groups.append({"params": packer_decay, "lr": lr * packer_lr_scale, "weight_decay": weight_decay})
+        group_is_s1.append(False)
     if packer_nodecay:
         groups.append({"params": packer_nodecay, "lr": lr * packer_lr_scale, "weight_decay": 0.0})
+        group_is_s1.append(False)
     if stage1_decay:
         groups.append({"params": stage1_decay, "lr": lr * stage1_lr_scale, "weight_decay": weight_decay})
+        group_is_s1.append(True)
     if stage1_nodecay:
         groups.append({"params": stage1_nodecay, "lr": lr * stage1_lr_scale, "weight_decay": 0.0})
+        group_is_s1.append(True)
     if llm_decay:
         groups.append({"params": llm_decay, "lr": llm_lr, "weight_decay": weight_decay})
+        group_is_s1.append(False)
     if llm_nodecay:
         groups.append({"params": llm_nodecay, "lr": llm_lr, "weight_decay": 0.0})
+        group_is_s1.append(False)
 
     opt = torch.optim.AdamW(groups)
     # 5% warmup (capped at 200 steps -> 200 steps at 4,000 steps; scales down cleanly for short runs)
     warmup = max(1, min(200, max(1, max_steps // 20)))
+    freeze_s1 = max(0, int(stage1_freeze_steps))
 
     def _lr_lambda(step: int) -> float:
         if step < warmup:
@@ -1929,7 +2003,19 @@ def build_optimizer_and_scheduler(
         prog = float(step - warmup) / float(max(1, max_steps - warmup))
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
+    def _s1_lr_lambda(step: int) -> float:
+        if step < freeze_s1:
+            return 0.0
+        post_step = step - freeze_s1
+        rem = max(1, max_steps - freeze_s1)
+        post_warm = max(1, min(50, max(1, rem // 10)))
+        if post_step < post_warm:
+            return float(post_step + 1) / float(post_warm)
+        prog = float(post_step - post_warm) / float(max(1, rem - post_warm))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    lambdas = [(_s1_lr_lambda if (is_s1 and freeze_s1 > 0) else _lr_lambda) for is_s1 in group_is_s1]
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambdas)
     return opt, sched
 
 
@@ -1972,6 +2058,8 @@ def train_main(args: argparse.Namespace) -> Path:
 
     stage1_warm_keys: set[str] = set()
     eff_stage1_lr_scale = float(getattr(args, "stage1_lr_scale", 0.15))
+    raw_freeze_steps = int(getattr(args, "stage1_freeze_steps", -1))
+    eff_stage1_freeze_steps: Optional[int] = None
     stage1_warm_active = False
 
     # Peek resumable checkpoint metadata FIRST so standalone `--resume-training` always rebuilds
@@ -1985,6 +2073,8 @@ def train_main(args: argparse.Namespace) -> Path:
             stage1_warm_active = True
             if rt_ckpt.get("stage1_lr_scale") is not None:
                 eff_stage1_lr_scale = float(rt_ckpt["stage1_lr_scale"])
+            # Default missing key in legacy v4 latest.pt to 0 so resuming v4 never adds a retroactive freeze!
+            eff_stage1_freeze_steps = int(rt_ckpt.get("stage1_freeze_steps", 0))
 
     if getattr(args, "init_from_stage1", None):
         from quvis_pharm.distill import resolve_checkpoint_path
@@ -2007,9 +2097,10 @@ def train_main(args: argparse.Namespace) -> Path:
         # `slot_a/b_embed`) stay at full 1.0x LR for Chem-DeepStack alignment!
         _s2_only_tokens = (
             "fsmol_cls.", "fsmol_reg.", "stereo_cliff_cls.", "chidek_cls.", "llm_res_gate",
-            "diff_projs.", "global_pair_proj.", "ext_pair_", "ext_elec_pair_", "ext_unimol_pair_",
+            "diff_projs.", "global_pair_proj.", "ext_pair_", "ext_elec_pair_", "ext_unimol_pair",
             "chiral_frame_proj.", "chiral_frame_pair", "ext_level_projs.", "ext_token_bias",
-            "slot_a_embed", "slot_b_embed", "aux_proj_", "eta_ax", "eta_odd_pair",
+            "slot_a_embed", "slot_b_embed", "aux_proj_l0_odd.", "aux_proj_l1.", "aux_proj_l2.",
+            "eta_ax", "eta_odd_pair",
         )
         s1_trained = s1_ckpt.get("trained_keys")
         if not stage1_warm_keys:
@@ -2129,11 +2220,24 @@ def train_main(args: argparse.Namespace) -> Path:
     # If resuming a Stage-1-warm-started run without re-passing --init-from-stage1, keep chidek_llm_res_gate frozen!
     if stage == 2 and stage1_warm_active and hasattr(model.heads, "chidek_llm_res_gate"):
         model.heads.chidek_llm_res_gate.requires_grad_(False)
+    if stage == 2 and stage1_warm_active and eff_stage1_freeze_steps is None:
+        eff_stage1_freeze_steps = (
+            max(0, raw_freeze_steps)
+            if raw_freeze_steps >= 0
+            else min(200, max(1, int(args.max_steps) // 6))
+        )
+        if eff_stage1_freeze_steps > 0:
+            logger.info(
+                "Stage-2 Warmup Freeze active: protecting %d Stage-1 params at lr=0.0 for Steps 1..%d while Chem-DeepStack + LoRA + <answer> align.",
+                len(stage1_warm_keys),
+                eff_stage1_freeze_steps,
+            )
+    resolved_freeze_steps = int(eff_stage1_freeze_steps or 0)
 
     # Stage-aware optimizer scales:
-    # - Stage 2 warm-started from Stage 1: protect converged Stage-1 params (0.15x LR), keep LoRA
-    #   gentle (<= 2e-5 so Span-1 h_assay doesn't drift before Chem-DeepStack warms up!), and gently
-    #   open fsmol/cliff residual gates (0.5x LR).
+    # - Stage 2 warm-started from Stage 1: freeze Stage-1 params for `eff_stage1_freeze_steps`
+    #   (lr=0.0), then unfreeze at gentle 0.15x LR; keep LoRA gentle (<= 2e-5 so Span-1 h_assay
+    #   doesn't drift before Chem-DeepStack warms up!), and gently open fsmol/cliff residual gates (0.5x LR).
     packer_lr_scale = 0.60 if (stage == 2 and args.init_packer_from and not stage1_warm_active) else 1.0
     gate_lr_scale = 1.0 if stage == 3 else 1.5
     eff_lr = args.grpo_lr if stage == 3 else args.lr
@@ -2155,6 +2259,7 @@ def train_main(args: argparse.Namespace) -> Path:
         gate_lr_scale=gate_lr_scale,
         stage1_warm_keys=stage1_warm_keys if (stage == 2 and stage1_warm_active) else None,
         stage1_lr_scale=eff_stage1_lr_scale,
+        stage1_freeze_steps=resolved_freeze_steps if (stage == 2 and stage1_warm_active) else 0,
         res_gate_lr_scale=0.50 if (stage == 2 and stage1_warm_active) else 1.0,
     )
 
@@ -2168,6 +2273,7 @@ def train_main(args: argparse.Namespace) -> Path:
             "benchmarks": benchmarks,
             "stage1_warm_keys": sorted(stage1_warm_keys) if stage1_warm_active else [],
             "stage1_lr_scale": float(eff_stage1_lr_scale) if stage1_warm_active else 1.0,
+            "stage1_freeze_steps": resolved_freeze_steps if stage1_warm_active else 0,
             "model_config": cfg.to_dict(),
             "model_state": model.trainable_state_dict(),
         }
@@ -2300,16 +2406,18 @@ def train_main(args: argparse.Namespace) -> Path:
     cf_gen = torch.Generator(device="cpu").manual_seed(args.seed + 999)
     infonce_queue = CrossAssayInfoNCEQueue(max_size=int(args.infonce_queue_size)) if eff_infonce_weight > 0.0 else None
 
-    # Step-0 Baseline Guard when Stage 2 warm-starts from converged Stage-1 dual encoder:
-    # evaluates & saves Step 0 as initial best.pt so Stage 2 can NEVER regress Stage 1!
-    if stage == 2 and stage1_warm_keys and (start_step == 1 or not best_path.exists()):
+    # Diagnostic Step-0 reference log when Stage 2 warm-starts from Stage 1:
+    # NEVER save untrained Step-0 LLM/bridge as Stage-2 best.pt (Stage 2 must select a trained
+    # checkpoint with aligned Chem-DeepStack + <answer> generation!).
+    raw_val_gen = int(getattr(args, "val_gen_samples", -1))
+    eff_s2_val_gen = max(0, raw_val_gen) if raw_val_gen >= 0 else (32 if (stage == 2 and mode == "llm_full") else 0)
+    if stage == 2 and stage1_warm_keys and start_step == 1:
         val_m0 = evaluate_validation_score(
             model, val_records, cache, batch_size=val_bs, max_seq_len=args.max_seq_len,
             prompt_mode=args.prompt_mode, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
+            eval_gen_samples=eff_s2_val_gen, gen_max_new_tokens=12, gen_weight=0.15,
         )
-        best_score = float(val_m0["val_score"])
-        _save_ckpt(best_path, 0, best_score)
-        logger.info("[Stage2-Val step 0 (Stage-1 warm-start baseline)] %s", json.dumps({k: round(v, 4) for k, v in val_m0.items()}))
+        logger.info("[Stage2-Val step 0 (Stage-1 diagnostic reference — NOT saved as best.pt)] %s", json.dumps({k: round(v, 4) for k, v in val_m0.items()}))
 
     for step in range(start_step, args.max_steps + 1):
         # Advance dynamic prompt_mode epoch every 250 steps so mixed with_smiles/blind re-samples cleanly!
@@ -2479,6 +2587,12 @@ def train_main(args: argparse.Namespace) -> Path:
 
         if scaler is not None:
             scaler.unscale_(opt)
+        # Strictly null out gradients on warmup-frozen Stage-1 groups (lr <= 0.0) BEFORE clipping & AdamW.step()
+        # so frozen Stage-1 grads NEVER over-clip active Chem-DeepStack/LoRA updates OR pollute AdamW moments!
+        for grp in opt.param_groups:
+            if float(grp.get("lr", 0.0)) <= 0.0:
+                for p in grp["params"]:
+                    p.grad = None
         nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], args.max_grad_norm)
         if scaler is not None:
             scaler.step(opt)
@@ -2494,9 +2608,14 @@ def train_main(args: argparse.Namespace) -> Path:
                 stage, step, args.max_steps, time.time() - t0, step_loss_val, step_nce_val, step_cf_val, kd_str, opt.param_groups[0]["lr"],
             )
         if step % max(1, args.eval_every) == 0 or step == args.max_steps:
+            # Release backward .grad tensors before validation + autoregressive generation (critical for 35B VRAM!)
+            opt.zero_grad(set_to_none=True)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             val_m = evaluate_validation_score(
                 model, val_records, cache, batch_size=val_bs, max_seq_len=args.max_seq_len,
                 prompt_mode=args.prompt_mode, amp_device=amp_device, dtype_amp=dtype_amp, use_amp=use_amp, seed=args.seed,
+                eval_gen_samples=eff_s2_val_gen, gen_max_new_tokens=12, gen_weight=0.15,
             )
             logger.info("[Stage%d-Val step %d] %s", stage, step, json.dumps({k: round(v, 4) for k, v in val_m.items()}))
             if val_m["val_score"] >= best_score or not best_path.exists():
@@ -2505,6 +2624,8 @@ def train_main(args: argparse.Namespace) -> Path:
             # Save resumable latest.pt every eval_every steps so Colab disconnects never lose training progress!
             _save_ckpt(state_dir / "latest.pt", step, best_score, include_opt=True)
 
+    if not best_path.exists():
+        _save_ckpt(best_path, min(args.max_steps, max(start_step - 1, 0)), best_score)
     _save_ckpt(state_dir / "latest.pt", args.max_steps, best_score, include_opt=True)
     _mark_completed(best_score)
     return best_path
@@ -2523,6 +2644,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--init-packer-from", type=str, default=None)
     p.add_argument("--init-from-stage1", type=str, default=None, help="Warm-start Stage 2 with ALL converged Stage-1 dual-encoder weights (packer + ESM-2 + heads) & zeroed LLM residual gates.")
     p.add_argument("--stage1-lr-scale", type=float, default=0.15, help="Protected LR multiplier for Stage-1 warm-started weights during Stage 2.")
+    p.add_argument("--stage1-freeze-steps", type=int, default=-1, help="Steps to freeze Stage-1 warm-started params at lr=0.0 while Chem-DeepStack+LoRA align (-1 = auto min(200, max_steps//6)).")
+    p.add_argument("--val-gen-samples", type=int, default=-1, help="Stratified blind generation samples evaluated during Stage-2 validation (-1 = auto 32 for Stage 2).")
     p.add_argument("--resume", type=str, default=None)
     p.add_argument("--resume-training", type=str, default=None, help="Auto-resume mid-stage checkpoint (weights + opt + sched + step).")
     p.add_argument("--seed", type=int, default=42)

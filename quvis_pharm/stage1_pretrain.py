@@ -46,6 +46,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from quvis_pharm.baselines import compute_hashed_assay_bow
 from quvis_pharm.eval_suite import (
     _build_global_assay_shuffle,
     _build_global_mol_shuffle,
@@ -187,8 +188,8 @@ def extract_llm_assay_embeddings(
 
     Uses the EXACT same OOM-proof loader (`QuantumVisionLLM.load_base_llm_and_tokenizer`),
     fixed Span-1 cap (`max(64, max_seq_len - 192)`), neutral PLE padding, causal backbone forward,
-    and final-token gather index `l1 - 1` as Stage-2 `_run_llm_forward` so Stage-1 `h_assay`
-    lives in the exact Stage-2 hidden space (BF16 zero-overflow storage).
+    and per-row Span-1 mean-pooling over `[:len(ids)]` as Stage-2 `_run_llm_forward` so Stage-1
+    `h_assay` lives in the exact Stage-2 hidden space (BF16 zero-overflow storage).
     """
     unique_texts = sorted({str(t).strip() for t in assay_texts if str(t or "").strip()})
     emb_map: Dict[str, torch.Tensor] = {}
@@ -201,15 +202,21 @@ def extract_llm_assay_embeddings(
                 saved_llm = str(blob.get("llm_name") or "")
                 saved_msl = int(blob.get("max_seq_len") or max_seq_len)
                 saved_4bit = bool(blob.get("load_in_4bit", False))
-                if (not saved_llm or saved_llm == llm_name) and saved_msl == int(max_seq_len) and saved_4bit == bool(load_in_4bit):
+                saved_pool = str(blob.get("pooling") or "last")
+                if (
+                    (not saved_llm or saved_llm == llm_name)
+                    and saved_msl == int(max_seq_len)
+                    and saved_4bit == bool(load_in_4bit)
+                    and saved_pool == "mean"
+                ):
                     emb_map = {str(k): v.detach().cpu() for k, v in blob["embeddings"].items() if isinstance(v, torch.Tensor)}
                     d_hidden = int(blob.get("d_hidden") or 0)
                     if d_hidden == 0 and emb_map:
                         d_hidden = int(next(iter(emb_map.values())).numel())
                 else:
                     logger.info(
-                        "Assay cache %s settings mismatch (saved llm=%s msl=%d 4bit=%s vs requested %s %d %s); re-extracting.",
-                        cache_path, saved_llm, saved_msl, saved_4bit, llm_name, int(max_seq_len), bool(load_in_4bit),
+                        "Assay cache %s settings mismatch (saved llm=%s msl=%d 4bit=%s pool=%s vs requested %s %d %s mean); re-extracting.",
+                        cache_path, saved_llm, saved_msl, saved_4bit, saved_pool, llm_name, int(max_seq_len), bool(load_in_4bit),
                     )
         except Exception as exc:
             logger.warning("Could not read existing assay cache %s (%s); will re-extract.", cache_path, exc)
@@ -295,14 +302,12 @@ def extract_llm_assay_embeddings(
                 input_ids = torch.full((B_c, max_l), int(pad_id), dtype=torch.long, device=emb_dev)
                 ple_ids = torch.full((B_c, max_l), int(ple_pad_id), dtype=torch.long, device=emb_dev)
                 attn_mask = torch.zeros((B_c, max_l), dtype=torch.long, device=emb_dev)
-                last_idx = torch.zeros((B_c,), dtype=torch.long, device=emb_dev)
                 for b, (_, ids) in enumerate(chunk):
                     L = len(ids)
                     t_ids = torch.tensor(ids, dtype=torch.long, device=emb_dev)
                     input_ids[b, :L] = t_ids
                     ple_ids[b, :L] = t_ids
                     attn_mask[b, :L] = 1
-                    last_idx[b] = L - 1
 
                 inputs_embeds = embed_layer(input_ids)
                 bb_kwargs = {
@@ -315,12 +320,13 @@ def extract_llm_assay_embeddings(
                     bb_kwargs["ple_input_ids"] = ple_ids
                 out = backbone(**bb_kwargs)
                 last_h = out.last_hidden_state
-                idx_d = last_idx.to(device=last_h.device)
-                # Store BF16 (2 bytes, max 3.4e38 -> zero >65,504 outlier overflow, bit-exact with Stage-2 BF16!)
+                # v5 Isotropic Span-1 per-row mean-pooling over exact valid slice `[:len(ids)]`
+                # (zero `0.0 * NaN` pad hazard & bit-exact reduction order with Stage-2 `_run_llm_forward`!)
                 save_dt = torch.float16 if last_h.dtype == torch.float16 else torch.bfloat16
-                h_assay = last_h[torch.arange(B_c, device=last_h.device), idx_d].detach().to(device="cpu", dtype=save_dt)
-                for b, (a_txt, _) in enumerate(chunk):
-                    emb_map[a_txt] = h_assay[b].clone()
+                for b, (a_txt, ids) in enumerate(chunk):
+                    emb_map[a_txt] = (
+                        last_h[b, : len(ids)].float().mean(dim=0).detach().to(device="cpu", dtype=save_dt).clone()
+                    )
 
                 if (start // max(1, int(batch_size))) % 25 == 0 or (start + B_c) >= len(encoded_items):
                     logger.info(
@@ -339,6 +345,7 @@ def extract_llm_assay_embeddings(
                     "d_hidden": int(d_hidden),
                     "max_seq_len": int(max_seq_len),
                     "load_in_4bit": bool(eff_4bit),
+                    "pooling": "mean",
                     "num_assays": len(emb_map),
                     "embeddings": emb_map,
                 },
@@ -384,12 +391,18 @@ class Stage1DualEncoderModel(nn.Module):
             use_extensive_stream=cfg.use_extensive_stream,
             use_pareto_fusion=cfg.use_pareto_fusion,
             use_boltzmann_pool=cfg.use_boltzmann_pool,
+            use_local_chiral=(cfg.head_version >= 5),
             random_encoder_seed=cfg.random_encoder_seed,
         )
+        esm2_d = int(cfg.feature_dims.target_esm2_dim) if cfg.feature_dims.has_target_esm2 else 0
+        bow_d = int(cfg.feature_dims.assay_bow_dim) if cfg.head_version >= 5 else 0
         self.heads = TaskReadoutHeads(
             d_hidden=self.d_hidden,
             d_atom=cfg.d_level,
             dropout=cfg.dropout,
+            head_version=cfg.head_version,
+            esm2_dim=esm2_d,
+            assay_bow_dim=bow_d,
         )
         # Keep LLM residual gates strictly at 0.0 and freeze unused Stage-2 LLM subheads during
         # Stage 1 (so AdamW never decays unused random weights!). If `not has_chem` (e.g. smiles_only),
@@ -416,8 +429,8 @@ class Stage1DualEncoderModel(nn.Module):
                 self.heads.cliff_llm_res_gate.fill_(1.0)
                 self.heads.chidek_llm_res_gate.fill_(1.0)
 
-        # Exact layer-for-layer match to QuantumVisionLLM.target_esm2_proj + eta_esm2!
-        if cfg.feature_dims.has_target_esm2 and cfg.feature_dims.target_esm2_dim > 0:
+        # Legacy v3/v4 ESM-2 projector (in v5, ESM-2 lives cleanly at unit norm inside TaskReadoutHeads!)
+        if cfg.head_version <= 4 and cfg.feature_dims.has_target_esm2 and cfg.feature_dims.target_esm2_dim > 0:
             self.target_esm2_proj: Optional[nn.Module] = nn.Sequential(
                 nn.LayerNorm(cfg.feature_dims.target_esm2_dim),
                 nn.Dropout(cfg.dropout),
@@ -437,6 +450,7 @@ class Stage1DualEncoderModel(nn.Module):
         mol_a: Sequence[Optional[Dict[str, Any]]],
         mol_b: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
         h_assay: torch.Tensor,
+        assay_bow: Optional[torch.Tensor] = None,
         target_esm2: Optional[torch.Tensor] = None,
         has_target_esm2: Optional[torch.Tensor] = None,
         support_mols: Optional[Sequence[Sequence[Dict[str, Any]]]] = None,
@@ -480,6 +494,21 @@ class Stage1DualEncoderModel(nn.Module):
             packet.support_even = sup_even
             packet.support_odd = sup_odd
             packet.has_support = has_sup
+            if self.cfg.head_version >= 5 and mol_b is not None and any(m is not None for m in mol_b):
+                packet.local_chiral_scores = self.packer.compute_local_chiral_support_scores(
+                    mol_a_list=mol_a,
+                    mol_b_list=mol_b,
+                    support_mols_list=support_mols,
+                    support_labels_list=support_labels or [[] for _ in range(B)],
+                    support_pacts_list=support_pacts or [[] for _ in range(B)],
+                    device=device,
+                    is_zeroed=packet.is_zeroed,
+                    mirror_flip=mirror_flip,
+                    swap_pairs=swap_pairs,
+                    perturb_mode=perturb_mode,
+                    shuffle_perm=packet.shuffle_perm,
+                    generator=generator,
+                )
 
         h_as = h_assay.to(device=device, dtype=torch.float32)
         if self.target_esm2_proj is not None and self.eta_esm2 is not None and target_esm2 is not None:
@@ -503,11 +532,19 @@ class Stage1DualEncoderModel(nn.Module):
         cob = packet.global_odd_b if (packet.has_chem and not packet.is_zeroed) else None
         se = packet.support_even if (packet.support_even is not None and not packet.is_zeroed) else None
         so = packet.support_odd if (packet.support_odd is not None and not packet.is_zeroed) else None
+        lc = (
+            packet.local_chiral_scores
+            if (packet.local_chiral_scores is not None and not packet.is_zeroed)
+            else None
+        )
 
         return self.heads.predict_benchmark(
             benchmark,
             h_as,
             h_assay=h_as,
+            assay_bow=(assay_bow.to(device) if assay_bow is not None else None),
+            target_esm2=(target_esm2.to(device) if target_esm2 is not None else None),
+            has_target_esm2=(has_target_esm2.to(device) if has_target_esm2 is not None else None),
             chem_pooled=chem_pooled,
             chem_even=chem_even,
             chem_odd=chem_odd,
@@ -517,6 +554,7 @@ class Stage1DualEncoderModel(nn.Module):
             chem_odd_b=cob,
             support_even=se,
             support_odd=so,
+            local_chiral_scores=lc,
             is_zeroed=packet.is_zeroed,
         )
 
@@ -546,6 +584,8 @@ def _assemble_stage1_batch(
     assay_embs: Dict[str, torch.Tensor],
     d_hidden: int,
     *,
+    bow_cache: Optional[Dict[str, torch.Tensor]] = None,
+    assay_bow_dim: int = 2048,
     mol_id_override: Optional[Sequence[List[str]]] = None,
     assay_text_override: Optional[Sequence[str]] = None,
     target_id_override: Optional[Sequence[str]] = None,
@@ -556,6 +596,7 @@ def _assemble_stage1_batch(
     mol_b: List[Optional[Dict[str, Any]]] = []
     has_any_b = False
     h_assay = torch.zeros((B, d_hidden), dtype=torch.float32)
+    assay_bow = torch.zeros((B, int(assay_bow_dim)), dtype=torch.float32)
     esm_dim = int(cache.target_esm2_dim)
     target_esm2 = torch.zeros((B, esm_dim), dtype=torch.float32) if esm_dim > 0 else None
     has_esm2 = torch.zeros((B,), dtype=torch.bool) if esm_dim > 0 else None
@@ -595,6 +636,15 @@ def _assemble_stage1_batch(
             vec = assay_embs.get(raw_a_txt.strip())
         if vec is not None:
             h_assay[i] = vec.float()[:d_hidden]
+        if span1_key:
+            if bow_cache is not None:
+                bv = bow_cache.get(span1_key)
+                if bv is None:
+                    bv = torch.from_numpy(compute_hashed_assay_bow(span1_key, dim=int(assay_bow_dim)))
+                    bow_cache[span1_key] = bv
+                assay_bow[i] = bv
+            else:
+                assay_bow[i] = torch.from_numpy(compute_hashed_assay_bow(span1_key, dim=int(assay_bow_dim)))
 
         tid_cur = str(target_id_override[i]) if target_id_override is not None else str(meta.get("target_chembl_id") or "")
         target_ids.append(tid_cur)
@@ -623,6 +673,7 @@ def _assemble_stage1_batch(
         "mol_a_ids": mol_a_ids,
         "target_ids": target_ids,
         "h_assay": h_assay,
+        "assay_bow": assay_bow,
         "target_esm2": target_esm2,
         "has_target_esm2": has_esm2,
         "support_mols": sup_mols,
@@ -781,6 +832,7 @@ def evaluate_stage1_condition(
     batch_size: int = 256,
     seed: int = 42,
     prompt_mode: str = "with_smiles",
+    bow_cache: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
     bm = canonical_benchmark(benchmark)
     if not records:
@@ -814,6 +866,7 @@ def evaluate_stage1_condition(
             cache,
             assay_embs,
             model.d_hidden,
+            bow_cache=bow_cache,
             mol_id_override=mol_ovr[start:end] if mol_ovr is not None else None,
             assay_text_override=assay_ovr[start:end] if assay_ovr is not None else None,
             target_id_override=target_ovr[start:end] if target_ovr is not None else None,
@@ -824,6 +877,7 @@ def evaluate_stage1_condition(
             mol_a=b["mol_a"],
             mol_b=b["mol_b"],
             h_assay=b["h_assay"],
+            assay_bow=b["assay_bow"],
             target_esm2=b["target_esm2"],
             has_target_esm2=b["has_target_esm2"],
             support_mols=b["support_mols"],
@@ -920,6 +974,7 @@ def evaluate_stage1_val(
     *,
     batch_size: int = 256,
     seed: int = 42,
+    bow_cache: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Dict[str, float]:
     metrics: Dict[str, float] = {}
     w_num = 0.0
@@ -927,7 +982,7 @@ def evaluate_stage1_val(
     if val_by_bm.get("fsmol_zeroshot"):
         m_fs, _ = evaluate_stage1_condition(
             model, "fsmol_zeroshot", val_by_bm["fsmol_zeroshot"], cache, assay_embs,
-            control="clean", batch_size=batch_size, seed=seed,
+            control="clean", batch_size=batch_size, seed=seed, bow_cache=bow_cache,
         )
         metrics["val_fsmol_delta_auprc"] = float(m_fs.get("delta_auprc", 0.0))
         metrics["val_fsmol_auroc"] = float(m_fs.get("auroc", 0.5))
@@ -937,7 +992,7 @@ def evaluate_stage1_val(
     if val_by_bm.get("fsmol_stereo_cliff"):
         m_sc, _ = evaluate_stage1_condition(
             model, "fsmol_stereo_cliff", val_by_bm["fsmol_stereo_cliff"], cache, assay_embs,
-            control="clean", batch_size=batch_size, seed=seed,
+            control="clean", batch_size=batch_size, seed=seed, bow_cache=bow_cache,
         )
         metrics["val_stereo_cliff_acc"] = float(m_sc.get("acc", 0.5))
         metrics["val_stereo_enantiomer_acc"] = float(m_sc.get("enantiomer_acc", 0.5))
@@ -947,7 +1002,7 @@ def evaluate_stage1_val(
     if val_by_bm.get("chidek_optical"):
         m_ch, _ = evaluate_stage1_condition(
             model, "chidek_optical", val_by_bm["chidek_optical"], cache, assay_embs,
-            control="clean", batch_size=batch_size, seed=seed,
+            control="clean", batch_size=batch_size, seed=seed, bow_cache=bow_cache,
         )
         metrics["val_chidek_acc"] = float(m_ch.get("acc", 0.5))
         w_num += 0.15 * (2.0 * (metrics["val_chidek_acc"] - 0.5))
@@ -968,10 +1023,12 @@ def evaluate_stage1_test_suite(
     seed: int = 42,
     batch_size: int = 256,
     controls: Sequence[str] = ("clean", "zero", "shuffle", "assay_shuffle", "mirror"),
+    bow_cache: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Dict[str, Any]:
     nested_summary: Dict[str, Any] = {}
     flat_metrics: Dict[str, float] = {}
     all_instances: List[Dict[str, Any]] = []
+    eff_bow_cache = bow_cache if bow_cache is not None else {}
 
     for bm in benchmarks:
         if bm == "pharm_instruct":
@@ -989,6 +1046,7 @@ def evaluate_stage1_test_suite(
             m_dict, inst_list = evaluate_stage1_condition(
                 model, bm, test_recs, cache, assay_embs,
                 control=ctrl, batch_size=batch_size, seed=seed, prompt_mode="with_smiles",
+                bow_cache=eff_bow_cache,
             )
             bm_ctrl_metrics[ctrl] = m_dict
             if ctrl == "clean":
@@ -1142,11 +1200,18 @@ def train_stage1_dual(
         model.load_state_dict(p_matched, strict=False)
         logger.info("Initialized Stage-1 packer from %s (%d tensors loaded).", init_p, len(p_matched))
 
-    # Gentle regularized LR group for wide 4096-d assay/ESM-2 projections & cubic chiral scalarizers
+    # Gentle regularized LR group for wide assay/BoW/ESM-2 projections & cubic chiral scalarizers
     reg_decay_p: List[nn.Parameter] = []
     decay_p: List[nn.Parameter] = []
     nodecay_p: List[nn.Parameter] = []
-    _wide_tokens = ("target_esm2_proj.", "fsmol_llm_proj.", "mace_scalarizer.", "rho_scalarizer.")
+    _wide_tokens = (
+        "target_esm2_proj.",
+        "fsmol_llm_proj.",
+        "fsmol_esm2_proj.",
+        "fsmol_assay_bow_proj.",
+        "mace_scalarizer.",
+        "rho_scalarizer.",
+    )
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -1192,16 +1257,18 @@ def train_stage1_dual(
     t_start = time.time()
     global_step = 0
     trained_keys: set[str] = set()
+    bow_cache: Dict[str, torch.Tensor] = {}
 
-    def _run_batch_step(bm: str, recs_sub: Sequence[Dict[str, Any]]) -> float:
+    def _run_batch_step(bm: str, recs_sub: Sequence[Dict[str, Any]], *, record_grads: bool = False) -> float:
         nonlocal global_step
-        b = _assemble_stage1_batch(recs_sub, cache, assay_embs, d_hidden)
+        b = _assemble_stage1_batch(recs_sub, cache, assay_embs, d_hidden, bow_cache=bow_cache)
         opt.zero_grad(set_to_none=True)
         preds = model.forward_benchmark(
             bm,
             mol_a=b["mol_a"],
             mol_b=b["mol_b"],
             h_assay=b["h_assay"],
+            assay_bow=b["assay_bow"],
             target_esm2=b["target_esm2"],
             has_target_esm2=b["has_target_esm2"],
             support_mols=b["support_mols"],
@@ -1232,9 +1299,9 @@ def train_stage1_dual(
 
         if loss.requires_grad and torch.isfinite(loss):
             loss.backward()
-            # Record exact params that actually received Stage-1 gradient (so Stage 2 doesn't throttle
-            # untrained Stage-2-only packer modules like diff_projs / ext_level_projs / aux_proj_*)!
-            if global_step < 64:
+            # Record exact params that actually received Stage-1 gradient across all of Epoch 1
+            # (catches conditional params like cliff_assay_fallback_proj / cliff_even_proj / LocalChiral3DMatcher!)
+            if record_grads:
                 for pname, p in model.named_parameters():
                     if p.grad is not None and float(p.grad.detach().abs().max().item()) > 0.0:
                         trained_keys.add(pname)
@@ -1295,10 +1362,12 @@ def train_stage1_dual(
         recs_map = {"fsmol_zeroshot": fs_recs, "fsmol_stereo_cliff": sc_recs, "chidek_optical": ch_recs}
         for bm, idxs in schedule:
             sub = [recs_map[bm][i] for i in idxs]
-            lv = _run_batch_step(bm, sub)
+            lv = _run_batch_step(bm, sub, record_grads=(ep == 1))
             ep_losses[bm].append(lv)
 
-        val_m = evaluate_stage1_val(model, val_by_bm, cache, assay_embs, batch_size=args.batch_size, seed=args.seed)
+        val_m = evaluate_stage1_val(
+            model, val_by_bm, cache, assay_embs, batch_size=args.batch_size, seed=args.seed, bow_cache=bow_cache
+        )
         loss_str = " ".join(f"{bm[:4]}={float(np.mean(v)):.4f}" for bm, v in sorted(ep_losses.items()) if v)
         logger.info(
             "[Stage1-Dual ep %d/%d | %.1fs | lr=%.2e] %s | %s",
@@ -1344,6 +1413,7 @@ def train_stage1_dual(
         out_dir,
         seed=args.seed,
         batch_size=args.batch_size,
+        bow_cache=bow_cache,
     )
     atomic_write_json(
         out_dir / "config.json",
