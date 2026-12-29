@@ -3352,9 +3352,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 legacy_pt=args.legacy_pt,
             )
             return
-        raise ValueError(
-            f"--pooled-out is only supported for mace_off_large, mace_off_medium, aimnet2, and unimol2; got {args.encoder!r}"
-        )
         if args.encoder == "unimol2":
             extract_unimol2_pooled(
                 molecules=mols,
