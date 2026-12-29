@@ -1386,6 +1386,12 @@ def test_v4_fp2d_prototypical_stereo_and_stage1_dual_transfer() -> None:
             ("CC[C@H](O)C", "CC[C@@H](O)C", "val"),
             ("C[C@H](O)C(=O)O", "C[C@@H](O)C(=O)O", "test"),
         ]
+        sup_pairs = [
+            ("CC[C@H](O)F", "CC[C@@H](O)F"),
+            ("CC[C@H](N)Cl", "CC[C@@H](N)Cl"),
+            ("CCC[C@H](O)C", "CCC[C@@H](O)C"),
+            ("CC[C@H](O)C(=O)O", "CC[C@@H](O)C(=O)O"),
+        ]
         for idx, (sr, ss, sp) in enumerate(pairs):
             mr = embed_3d_deterministic(Chem.MolFromSmiles(sr), seed=300 + idx)
             assert mr is not None
@@ -1393,6 +1399,22 @@ def test_v4_fp2d_prototypical_stereo_and_stage1_dual_transfer() -> None:
             ni = canonical_non_isomeric_smiles(mr)
             aid = f"CHEMBL_V4_{idx}"
             mid_r, mid_s = f"v4_{idx}_r", f"v4_{idx}_s"
+            # Distinct non-leaking chiral support analog for zero-leakage validation!
+            sup_mr = embed_3d_deterministic(Chem.MolFromSmiles(sup_pairs[idx][0]), seed=350 + idx)
+            assert sup_mr is not None
+            sup_ms = mirror_mol_z(sup_mr)
+            sup_ni = canonical_non_isomeric_smiles(sup_mr)
+            sup_mid_r, sup_mid_s = f"v4_sup_{idx}_r", f"v4_sup_{idx}_s"
+            for smid, smobj, siso in (
+                (sup_mid_r, sup_mr, canonical_isomeric_smiles(sup_mr)),
+                (sup_mid_s, sup_ms, canonical_isomeric_smiles(sup_ms)),
+            ):
+                mols_sc.append(
+                    extract_mol_record(
+                        smobj, mol_id=smid, benchmark="fsmol_stereo_cliff", group_id=f"assay::{aid}", split=sp,
+                        smiles=sup_ni, canonical_smi=sup_ni, isomeric_smi=siso,
+                    )
+                )
             for mid, mobj, iso_s, y in ((mid_r, mr, canonical_isomeric_smiles(mr), 1), (mid_s, ms, canonical_isomeric_smiles(ms), 0)):
                 rec = extract_mol_record(
                     mobj, mol_id=mid, benchmark="fsmol_zeroshot", group_id=f"assay::{aid}", split=sp,
@@ -1427,7 +1449,7 @@ def test_v4_fp2d_prototypical_stereo_and_stage1_dual_transfer() -> None:
                         "pair_id": f"v4sp_{idx}", "subset": "enantiomer", "assay_chembl_id": aid,
                         "target_chembl_id": f"T_{idx}", "non_isomeric_smiles": ni,
                         "delta_pact": 2.0 if yv == 1 else -2.0,
-                        "support_mol_ids": [mid_r, mid_s],
+                        "support_mol_ids": [sup_mid_r, sup_mid_s],
                         "support_labels": [1, 0],
                         "support_pacts": [8.5, 4.5],
                     },
@@ -1440,11 +1462,15 @@ def test_v4_fp2d_prototypical_stereo_and_stage1_dual_transfer() -> None:
 
         # Write tiny synthetic MACE + ESM-2 caches so 3D chiral pseudoscalars & ESM-2 are active!
         mace_blob = {}
+        sc_by_id = {m["mol_id"]: m for m in mols_sc}
         for idx in range(len(pairs)):
             mr = _make_chiral_mol(seed=400 + idx, n_atoms=len(mols_zs[2 * idx]["atomic_numbers"]))
             mace_blob[f"v4_{idx}_r"] = {"h_l0": mr["mace_l0"], "h_l1": mr["mace_l1"], "h_l2": mr["mace_l2"], "h_final_l0": mr["mace_l0_final"]}
             # Exact P = -I mirror partner for _s
             mace_blob[f"v4_{idx}_s"] = {"h_l0": mr["mace_l0"], "h_l1": -mr["mace_l1"], "h_l2": mr["mace_l2"], "h_final_l0": mr["mace_l0_final"]}
+            smr = _make_chiral_mol(seed=450 + idx, n_atoms=len(sc_by_id[f"v4_sup_{idx}_r"]["atomic_numbers"]))
+            mace_blob[f"v4_sup_{idx}_r"] = {"h_l0": smr["mace_l0"], "h_l1": smr["mace_l1"], "h_l2": smr["mace_l2"], "h_final_l0": smr["mace_l0_final"]}
+            mace_blob[f"v4_sup_{idx}_s"] = {"h_l0": smr["mace_l0"], "h_l1": -smr["mace_l1"], "h_l2": smr["mace_l2"], "h_final_l0": smr["mace_l0_final"]}
         torch.save({"encoder": "mace", "molecules": mace_blob}, cache_dir / "all_mace.pt")
         esm_blob = {f"T_{i}": {"esm2": torch.randn(32, generator=torch.Generator().manual_seed(500 + i))} for i in range(len(pairs))}
         torch.save({"encoder": "esm2_targets", "molecules": esm_blob}, cache_dir / "targets_esm2.pt")
@@ -1532,7 +1558,10 @@ def test_v4_fp2d_prototypical_stereo_and_stage1_dual_transfer() -> None:
             "--data-dir", str(data_dir),
             "--cache-dir", str(cache_dir),
             "--out-dir", str(s1_out),
+            "--full-train-warmstart",
+            "--num-folds", "1",
             "--epochs", "2",
+            "--steps-per-epoch", "4",
             "--batch-size", "4",
             "--extract-batch-size", "4",
             "--max-seq-len", "192",
