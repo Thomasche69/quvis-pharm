@@ -2259,6 +2259,7 @@ def train_stage1_single_fold(
     # best Trunk-A basis with strictly disjoint 3-partition best snapshotting!
     # =========================================================================
     if (sc_tr or ch_tr) and opt_ch is not None and sched_ch is not None:
+        tb_no_improve = 0
         for ep in range(1, int(epochs) + 1):
             model.train()
             ep_sc_losses: List[float] = []
@@ -2328,17 +2329,24 @@ def train_stage1_single_fold(
             sc_score_cur = 0.5 * float(val_m_ch.get("val_stereo_cliff_acc", 0.5)) + 0.5 * float(val_m_ch.get("val_stereo_enantiomer_acc", 0.5))
             ch_score_cur = float(val_m_ch.get("val_chidek_acc", 0.5))
 
-            if (not best_cliff_sd) or (sc_tr and sc_score_cur >= best_sc_metric):
+            improved_tb = False
+            if (not best_cliff_sd) or (sc_tr and sc_score_cur > best_sc_metric + 1e-5):
+                if best_cliff_sd:
+                    improved_tb = True
                 best_sc_metric = sc_score_cur
                 best_cliff_sd = _snapshot_keys(
                     lambda k: (not _is_trunk_a_param(k)) and (not _is_chidek_param(k))
                 )
                 best_val_metrics["val_stereo_cliff_acc"] = float(val_m_ch.get("val_stereo_cliff_acc", 0.5))
                 best_val_metrics["val_stereo_enantiomer_acc"] = float(val_m_ch.get("val_stereo_enantiomer_acc", 0.5))
-            if (not best_chidek_sd) or (ch_tr and ch_score_cur >= best_ch_metric):
+            if (not best_chidek_sd) or (ch_tr and ch_score_cur > best_ch_metric + 1e-5):
+                if best_chidek_sd:
+                    improved_tb = True
                 best_ch_metric = ch_score_cur
                 best_chidek_sd = _snapshot_keys(_is_chidek_param)
                 best_val_metrics["val_chidek_acc"] = float(val_m_ch.get("val_chidek_acc", 0.5))
+
+            tb_no_improve = 0 if (improved_tb or ep == 1) else (tb_no_improve + 1)
 
             logger.info(
                 "[Stage1-%s TrunkB ep %d/%d | %.1fs] sc_loss=%.4f ch_loss=%.4f | val=%s",
@@ -2350,6 +2358,15 @@ def train_stage1_single_fold(
                 float(np.mean(ep_ch_losses)) if ep_ch_losses else 0.0,
                 json.dumps({k: round(v, 4) for k, v in val_m_ch.items()}),
             )
+            if val_ch_only and ep >= 6 and tb_no_improve >= 4:
+                logger.info(
+                    "[Stage1-%s TrunkB] Early stopping at ep %d/%d (no cliff/chidek val gain for %d epochs).",
+                    fold_tag,
+                    ep,
+                    epochs,
+                    tb_no_improve,
+                )
+                break
 
     # Merge strictly disjoint best Trunk-A + Cliff + ChiDeK weights cleanly into final fold model!
     merged_sd = model.transferable_state_dict()

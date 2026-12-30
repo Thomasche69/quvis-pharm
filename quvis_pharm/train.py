@@ -993,6 +993,7 @@ class FeatureCacheStore:
             fidx = self.lookup_fp2d_v6_idx(mid, csmi)
             if fidx >= 0:
                 out["fp_2d"] = torch.from_numpy(np.array(self.fp2d_v6_mat[fidx], dtype=np.float16, copy=True))
+                out["_fp2d_idx"] = int(fidx)
 
         cid = _extract_compound_idx_from_id(mid)
         if "mace_0e" not in out and self.pool_mace_0e is not None and self.pool_has_mace is not None:
