@@ -829,6 +829,15 @@ class QuVisScreenEngine:
         if stage1b_bundle and Path(stage1b_bundle).exists():
             import lightgbm as lgb
 
+            # On macOS (Apple Silicon), LightGBM's libomp collides with PyTorch's bundled libomp
+            # during parallel tree parsing (`LGBM_BoosterLoadModelFromString` on >=50 trees).
+            # Pinning LightGBM to 1 thread BEFORE constructing Booster avoids SIGSEGV with zero env vars!
+            if sys.platform == "darwin":
+                try:
+                    lgb.basic._LIB.LGBM_SetMaxThreads(1)
+                except Exception:
+                    pass
+
             b_blob = torch.load(stage1b_bundle, map_location="cpu", weights_only=False)
             self.calibration = dict(b_blob.get("calibration") or self.calibration)
             for s_r in b_blob.get("lgb_rank_models") or []:
