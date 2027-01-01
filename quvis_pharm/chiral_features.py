@@ -89,9 +89,10 @@ def _make_wl_projections() -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
     w_nbr = torch.randn((WL_HASH_DIM, WL_HASH_DIM), generator=g, dtype=torch.float32) / math.sqrt(WL_HASH_DIM)
     b_init = torch.rand((1, WL_HASH_DIM), generator=g, dtype=torch.float32) * (2.0 * math.pi)
     b_hop = torch.rand((1, WL_HASH_DIM), generator=g, dtype=torch.float32) * (2.0 * math.pi)
-    # Orthogonalize square matrices via QR so WL iterations never explode or vanish
-    q_s, _ = torch.linalg.qr(w_self)
-    q_n, _ = torch.linalg.qr(w_nbr)
+    # Orthogonalize square matrices via NumPy LAPACK QR (bit-exact fp32 parity <6e-7 with torch.linalg.qr,
+    # while avoiding Apple Silicon macOS libomp/LAPACK segfaults if LightGBM is imported before PyTorch!)
+    q_s = torch.from_numpy(np.linalg.qr(w_self.numpy())[0]).to(torch.float32)
+    q_n = torch.from_numpy(np.linalg.qr(w_nbr.numpy())[0]).to(torch.float32)
     return w_init, q_s, q_n, b_init, b_hop
 
 

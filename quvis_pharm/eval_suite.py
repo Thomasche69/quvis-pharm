@@ -712,7 +712,11 @@ def load_model_from_checkpoint(
         cfg.load_in_4bit = bool(load_in_4bit)
     if device.type != "cuda":
         cfg.load_in_4bit = False
-    model = QuantumVisionLLM(cfg)
+    model = QuantumVisionLLM(
+        cfg,
+        device_pref=str(device),
+        preserve_requested_dtype=(eff_dtype is not None),
+    )
     model.load_trainable_state_dict(ckpt["model_state"], strict=False)
     model.to(device)
     model.eval()

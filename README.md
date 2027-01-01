@@ -75,7 +75,29 @@ python scripts/run_frontier_g4.py \
   --eval-generation
 ```
 
-Or open [`notebooks/QuVis_Pharm_Frontier_G4.ipynb`](notebooks/QuVis_Pharm_Frontier_G4.ipynb) directly on a 96 GB Colab G4 runtime.
+Or open [`notebooks/QuVis_Pharm_Frontier_G4.ipynb`](notebooks/QuVis_Pharm_Frontier_G4.ipynb) directly on a Colab A100 / G4 runtime.
+
+---
+
+## Unified Specialist Router & Mac Studio Autonomous Serving (v6.2)
+
+Pretrained v6.2 checkpoints (`Stage-1 5-Fold`, `Stage-1B LightGBM+CCA`, `Stage-1 Warm-Start`, and `Stage-2 Qwen3.5-9B + ChemDeepStack`) are published at [`Thomasche/quvis-pharm-v6-2-clean-chiral-qwen3_5-9b`](https://huggingface.co/Thomasche/quvis-pharm-v6-2-clean-chiral-qwen3_5-9b) and can be run autonomously via **`QuVisRouter`** (see [`docs/MAC_STUDIO_AUTONOMOUS.md`](docs/MAC_STUDIO_AUTONOMOUS.md)):
+
+```bash
+# Persistent local HTTP JSON daemon (Apple Silicon Mac Studio: CPU Tier-1/Chiral + lazy MPS bf16 Qwen3.5-9B)
+python -m quvis_pharm.serve daemon \
+  --hf-repo Thomasche/quvis-pharm-v6-2-clean-chiral-qwen3_5-9b \
+  --with-stage2 --host 127.0.0.1 --port 8765
+
+# One-shot auto-routed CLI (virtual screening, Top-K cascade, 3D enantiomer compare, 589 nm optical, or Q&A)
+python -m quvis_pharm.serve route \
+  --hf-repo Thomasche/quvis-pharm-v6-2-clean-chiral-qwen3_5-9b \
+  --assay "Inhibition of human BACE1" \
+  --smiles "CC(C)Cc1ccc([C@@H](C)C(=O)O)cc1" "CC(=O)Oc1ccccc1C(=O)O"
+
+# Interactive Gradio 3D web app
+python -m quvis_pharm.serve ui --hf-repo Thomasche/quvis-pharm-v6-2-clean-chiral-qwen3_5-9b
+```
 
 ## License
 Apache-2.0

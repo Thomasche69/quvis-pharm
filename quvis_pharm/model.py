@@ -6985,6 +6985,8 @@ class QuantumVisionLLM(nn.Module):
         tokenizer: Optional[Any] = None,
         llm_override: Optional[nn.Module] = None,
         tokenizer_override: Optional[Any] = None,
+        device_pref: str = "auto",
+        preserve_requested_dtype: bool = False,
     ) -> None:
         super().__init__()
         if cfg.mode not in VALID_MODES:
@@ -7037,7 +7039,11 @@ class QuantumVisionLLM(nn.Module):
         else:
             supplied_llm = llm_override if llm_override is not None else llm_model
             if supplied_llm is None:
-                prepared_llm, loaded_tok, resolved_targets = self._load_llm_and_lora(cfg)
+                prepared_llm, loaded_tok, resolved_targets = self._load_llm_and_lora(
+                    cfg,
+                    device_pref=device_pref,
+                    preserve_requested_dtype=preserve_requested_dtype,
+                )
                 self.llm = prepared_llm
                 if self.tokenizer is None:
                     self.tokenizer = loaded_tok
@@ -7280,6 +7286,8 @@ class QuantumVisionLLM(nn.Module):
         dtype_str: str = "bf16",
         load_in_4bit: bool = False,
         drop_vision_tower: bool = True,
+        device_pref: str = "auto",
+        preserve_requested_dtype: bool = False,
     ) -> Tuple[nn.Module, Any, bool]:
         """Shared OOM-proof base LLM loader used by BOTH Stage-1 Span-1 extraction and Stage-2 LoRA.
 
@@ -7295,7 +7303,10 @@ class QuantumVisionLLM(nn.Module):
         except ImportError:
             AutoModelForImageTextToText = None  # type: ignore
 
-        _, eff_dtype_str, _, _, _ = resolve_device_and_dtype("auto", dtype_str)
+        if preserve_requested_dtype:
+            eff_dtype_str = (dtype_str or "bf16").strip().lower()
+        else:
+            _, eff_dtype_str, _, _, _ = resolve_device_and_dtype(device_pref, dtype_str)
         dtype = cls._torch_dtype(eff_dtype_str)
         tokenizer = AutoTokenizer.from_pretrained(llm_name, trust_remote_code=True)
         if tokenizer.pad_token is None:
@@ -7441,19 +7452,35 @@ class QuantumVisionLLM(nn.Module):
 
     @classmethod
     def _load_llm_and_lora(
-        cls, cfg: ModelConfig
+        cls,
+        cfg: ModelConfig,
+        *,
+        device_pref: str = "auto",
+        preserve_requested_dtype: bool = False,
     ) -> Tuple[nn.Module, Any, List[str]]:
         base, tokenizer, eff_4bit = cls.load_base_llm_and_tokenizer(
             cfg.llm_name,
             dtype_str=cfg.dtype,
             load_in_4bit=bool(cfg.load_in_4bit),
             drop_vision_tower=bool(cfg.drop_vision_tower),
+            device_pref=device_pref,
+            preserve_requested_dtype=preserve_requested_dtype,
         )
         cfg.load_in_4bit = bool(eff_4bit)
 
-        for p in base.parameters():
+        # Only upcast 1D fp16 *norm* parameters on CUDA (where autocast handles mixed dtypes).
+        # NEVER upcast nn.Linear.bias (e.g., Qwen q/k/v_proj.bias) to fp32 on MPS/CPU:
+        # F.linear(fp16, fp16, fp32) aborts Apple Silicon Metal with SIGABRT!
+        upcast_fp16_norms = bool(torch.cuda.is_available() and not str(device_pref).lower().startswith(("mps", "cpu")))
+        for p_name, p in base.named_parameters():
             p.requires_grad = False
-            if p.ndim == 1 and p.dtype == torch.float16 and p.__class__.__name__ != "Params4bit":
+            if (
+                upcast_fp16_norms
+                and p.ndim == 1
+                and p.dtype == torch.float16
+                and "norm" in p_name.lower()
+                and p.__class__.__name__ != "Params4bit"
+            ):
                 p.data = p.data.to(torch.float32)
         base.config.use_cache = False
         if getattr(base.config, "text_config", None) is not None:
